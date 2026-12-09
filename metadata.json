@@ -1,0 +1,6 @@
+{
+  "name": "RokuDeck",
+  "description": "LAN remote control console for managing up to 4 Roku Ultra streaming devices with tactile controls, keyboard entry, channel launching, and multi-room sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,752 @@
+import dgram from 'node:dgram';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import type { Request, Response } from 'express';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const ROKU_ECP_PORT = 8060;
+const COMMAND_TIMEOUT_MS = 2500;
+const STATUS_TIMEOUT_MS = 2200;
+const SCAN_TIMEOUT_MS = 450;
+
+const ALLOWED_ECP_KEYS = new Set([
+  'Home',
+  'Rev',
+  'Fwd',
+  'Play',
+  'Select',
+  'Left',
+  'Right',
+  'Down',
+  'Up',
+  'Back',
+  'InstantReplay',
+  'Info',
+  'Backspace',
+  'Search',
+  'Enter',
+  'FindRemote',
+  'VolumeDown',
+  'VolumeMute',
+  'VolumeUp',
+  'PowerOff',
+  'PowerOn',
+  'Power',
+  'ChannelUp',
+  'ChannelDown',
+  'InputTuner',
+  'InputHDMI1',
+  'InputHDMI2',
+  'InputHDMI3',
+  'InputHDMI4',
+  'InputAV1',
+]);
+
+interface ParsedDeviceInfo {
+  udn?: string;
+  serialNumber?: string;
+  deviceId?: string;
+  modelName?: string;
+  modelNumber?: string;
+  userDeviceName?: string;
+  friendlyDeviceName?: string;
+  softwareVersion?: string;
+  powerMode?: string;
+  networkType?: string;
+  supportsFindRemote?: boolean;
+  isTv?: boolean;
+}
+
+interface ParsedApp {
+  id: string;
+  name: string;
+  type: string;
+  version: string;
+}
+
+interface ParsedMediaPlayer {
+  state: string;
+  positionMs: number;
+  durationMs: number;
+}
+
+function decodeXmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)))
+    .trim();
+}
+
+function extractXmlTag(xml: string, tag: string): string | undefined {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, 'i');
+  const match = re.exec(xml);
+  return match ? decodeXmlEntities(match[1]) : undefined;
+}
+
+/**
+ * Strictly validates that the provided host is a private RFC1918 LAN IPv4 address.
+ * Blocks loopback (127.0.0.0/8), link-local/cloud metadata (169.254.0.0/16),
+ * public routable IPs, hostnames, and broadcast/network endpoints.
+ */
+function validatePrivateLanIp(rawHost: unknown): string | null {
+  if (typeof rawHost !== 'string') return null;
+  const host = rawHost.trim();
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return null;
+
+  const octets = match.slice(1).map((n) => Number(n));
+  if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+
+  const [a, b, c, d] = octets;
+
+  // Reject network (.0) and broadcast (.255) host addresses
+  if (d === 0 || d === 255) return null;
+
+  // Allow strictly RFC1918 private ranges:
+  // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+  const is10 = a === 10;
+  const is172 = a === 172 && b >= 16 && b <= 31;
+  const is192 = a === 192 && b === 168;
+
+  if (!is10 && !is172 && !is192) return null;
+
+  return `${a}.${b}.${c}.${d}`;
+}
+
+function validateSubnetPrefix(rawPrefix: unknown): string | null {
+  if (typeof rawPrefix !== 'string') return null;
+  const prefix = rawPrefix.trim().replace(/\.$/, '');
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(prefix);
+  if (!match) return null;
+
+  const [a, b, c] = match.slice(1).map((n) => Number(n));
+  if ([a, b, c].some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+
+  const is10 = a === 10;
+  const is172 = a === 172 && b >= 16 && b <= 31;
+  const is192 = a === 192 && b === 168;
+  if (!is10 && !is172 && !is192) return null;
+
+  return `${a}.${b}.${c}`;
+}
+
+function validateAppId(rawAppId: unknown): string | null {
+  if (typeof rawAppId !== 'string' && typeof rawAppId !== 'number') return null;
+  const appId = String(rawAppId).trim();
+  if (!/^[a-zA-Z0-9._-]{1,32}$/.test(appId)) return null;
+  return appId;
+}
+
+function validateEcpKey(rawKey: unknown): string | null {
+  if (typeof rawKey !== 'string') return null;
+  const key = rawKey.trim();
+  if (ALLOWED_ECP_KEYS.has(key)) return key;
+  if (/^Lit_[A-Za-z0-9%._~-]{1,12}$/.test(key)) return key;
+  return null;
+}
+
+function buildRokuUrl(ip: string, endpointPath: string): string {
+  return `http://${ip}:${ROKU_ECP_PORT}${endpointPath}`;
+}
+
+async function fetchRoku(
+  ip: string,
+  endpointPath: string,
+  method: 'GET' | 'POST',
+  timeoutMs: number
+): Promise<{ ok: boolean; status: number; text: string; elapsedMs: number; error?: string }> {
+  const started = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(buildRokuUrl(ip, endpointPath), {
+      method,
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    return {
+      ok: response.ok,
+      status: response.status,
+      text,
+      elapsedMs: Date.now() - started,
+    };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.name === 'AbortError'
+          ? 'Connection timed out'
+          : err.message
+        : 'Network unreachable';
+    return {
+      ok: false,
+      status: 0,
+      text: '',
+      elapsedMs: Date.now() - started,
+      error: message,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseDeviceInfoXml(xml: string): ParsedDeviceInfo {
+  return {
+    udn: extractXmlTag(xml, 'udn'),
+    serialNumber: extractXmlTag(xml, 'serial-number'),
+    deviceId: extractXmlTag(xml, 'device-id'),
+    modelName: extractXmlTag(xml, 'model-name'),
+    modelNumber: extractXmlTag(xml, 'model-number'),
+    userDeviceName: extractXmlTag(xml, 'user-device-name'),
+    friendlyDeviceName: extractXmlTag(xml, 'friendly-device-name'),
+    softwareVersion: extractXmlTag(xml, 'software-version'),
+    powerMode: extractXmlTag(xml, 'power-mode'),
+    networkType: extractXmlTag(xml, 'network-type'),
+    supportsFindRemote: extractXmlTag(xml, 'supports-find-remote') === 'true',
+    isTv: extractXmlTag(xml, 'is-tv') === 'true',
+  };
+}
+
+function parseAppsXml(xml: string): ParsedApp[] {
+  const apps: ParsedApp[] = [];
+  const regex = /<app\s+([^>]+)>([\s\S]*?)<\/app>/gi;
+  let match: RegExpExecArray | null = null;
+  while ((match = regex.exec(xml)) !== null) {
+    const attrs = match[1];
+    const name = decodeXmlEntities(match[2]);
+    const idMatch = /id="([^"]+)"/i.exec(attrs);
+    const typeMatch = /type="([^"]+)"/i.exec(attrs);
+    const versionMatch = /version="([^"]+)"/i.exec(attrs);
+    if (idMatch && name) {
+      apps.push({
+        id: idMatch[1],
+        name,
+        type: typeMatch ? typeMatch[1] : 'appl',
+        version: versionMatch ? versionMatch[1] : '',
+      });
+    }
+  }
+  return apps;
+}
+
+function parseActiveAppXml(xml: string): { id?: string; name: string } {
+  const appWithId = /<app[^>]*id="([^"]+)"[^>]*>([\s\S]*?)<\/app>/i.exec(xml);
+  if (appWithId) {
+    return { id: appWithId[1], name: decodeXmlEntities(appWithId[2]) };
+  }
+  const plainApp = extractXmlTag(xml, 'app');
+  return { name: plainApp || 'Home Screen' };
+}
+
+function parseMediaPlayerXml(xml: string): ParsedMediaPlayer {
+  const stateMatch = /<player[^>]*state="([^"]+)"/i.exec(xml);
+  const posRaw = extractXmlTag(xml, 'position') || '0';
+  const durRaw = extractXmlTag(xml, 'duration') || '0';
+  return {
+    state: stateMatch ? stateMatch[1] : 'none',
+    positionMs: parseInt(posRaw, 10) || 0,
+    durationMs: parseInt(durRaw, 10) || 0,
+  };
+}
+
+function getLocalLanInterfaces(): Array<{ name: string; address: string; subnetPrefix: string }> {
+  const result: Array<{ name: string; address: string; subnetPrefix: string }> = [];
+  const interfaces = os.networkInterfaces();
+  for (const [name, addrs] of Object.entries(interfaces)) {
+    if (!addrs) continue;
+    for (const info of addrs) {
+      if (info.family === 'IPv4' && !info.internal) {
+        const valid = validatePrivateLanIp(info.address);
+        if (valid) {
+          const parts = valid.split('.');
+          result.push({
+            name,
+            address: valid,
+            subnetPrefix: `${parts[0]}.${parts[1]}.${parts[2]}`,
+          });
+        }
+      }
+    }
+  }
+  return result;
+}
+
+async function discoverRokusViaSsdp(durationMs = 2200): Promise<string[]> {
+  return new Promise((resolve) => {
+    const discovered = new Set<string>();
+    const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+
+    const ssdpPayload = Buffer.from(
+      [
+        'M-SEARCH * HTTP/1.1',
+        'HOST: 239.255.255.250:1900',
+        'MAN: "ssdp:discover"',
+        'MX: 2',
+        'ST: roku:ecp',
+        '',
+        '',
+      ].join('\r\n')
+    );
+
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors
+      }
+      resolve(Array.from(discovered));
+    };
+
+    const timer = setTimeout(finish, durationMs);
+
+    socket.on('error', () => {
+      clearTimeout(timer);
+      finish();
+    });
+
+    socket.on('message', (msg, rinfo) => {
+      const text = msg.toString('utf8');
+      if (/roku:ecp/i.test(text) || /Roku/i.test(text)) {
+        const locationMatch = /LOCATION:\s*http:\/\/(\d{1,3}(?:\.\d{1,3}){3}):8060/i.exec(text);
+        const candidateIp = locationMatch ? locationMatch[1] : rinfo.address;
+        const validIp = validatePrivateLanIp(candidateIp);
+        if (validIp) {
+          discovered.add(validIp);
+        }
+      }
+    });
+
+    try {
+      socket.bind(0, () => {
+        try {
+          socket.setBroadcast(true);
+          socket.send(ssdpPayload, 0, ssdpPayload.length, 1900, '239.255.255.250');
+          // Send a second probe 400ms later for UDP reliability
+          setTimeout(() => {
+            if (!finished) {
+              try {
+                socket.send(ssdpPayload, 0, ssdpPayload.length, 1900, '239.255.255.250');
+              } catch {
+                // Ignore if socket already closing
+              }
+            }
+          }, 400);
+        } catch {
+          clearTimeout(timer);
+          finish();
+        }
+      });
+    } catch {
+      clearTimeout(timer);
+      finish();
+    }
+  });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function createServer() {
+  const app = express();
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const lanInterfaces = getLocalLanInterfaces();
+    res.json({
+      ok: true,
+      ecpPort: ROKU_ECP_PORT,
+      lanInterfaces,
+      likelyHomeLan: lanInterfaces.some(
+        (iface) => iface.subnetPrefix.startsWith('192.168.') || iface.subnetPrefix.startsWith('10.0.')
+      ),
+    });
+  });
+
+  app.get('/api/roku/discover', async (_req: Request, res: Response) => {
+    const ips = await discoverRokusViaSsdp(2200);
+    const devices = await Promise.all(
+      ips.map(async (ip) => {
+        const infoRes = await fetchRoku(ip, '/query/device-info', 'GET', STATUS_TIMEOUT_MS);
+        const info = infoRes.ok ? parseDeviceInfoXml(infoRes.text) : {};
+        return {
+          ip,
+          name: info.userDeviceName || info.friendlyDeviceName || info.modelName || `Roku (${ip})`,
+          modelName: info.modelName || 'Roku Ultra',
+          modelNumber: info.modelNumber || '',
+          serialNumber: info.serialNumber || '',
+          powerMode: info.powerMode || 'PowerOn',
+          softwareVersion: info.softwareVersion || '',
+          supportsFindRemote: Boolean(info.supportsFindRemote),
+        };
+      })
+    );
+
+    res.json({
+      devices,
+      lanInterfaces: getLocalLanInterfaces(),
+    });
+  });
+
+  app.post('/api/roku/scan', async (req: Request, res: Response) => {
+    const prefix = validateSubnetPrefix(req.body?.subnet);
+    if (!prefix) {
+      res.status(400).json({ error: 'Provide a valid private LAN /24 prefix (e.g. 192.168.1 or 10.0.0).' });
+      return;
+    }
+
+    const found: Array<{
+      ip: string;
+      name: string;
+      modelName: string;
+      modelNumber: string;
+      serialNumber: string;
+      powerMode: string;
+      softwareVersion: string;
+      supportsFindRemote: boolean;
+    }> = [];
+
+    const hosts: string[] = [];
+    for (let i = 1; i <= 254; i++) {
+      hosts.push(`${prefix}.${i}`);
+    }
+
+    const BATCH_SIZE = 32;
+    for (let i = 0; i < hosts.length; i += BATCH_SIZE) {
+      const batch = hosts.slice(i, i + BATCH_SIZE);
+      const batchResults = await Promise.all(
+        batch.map(async (ip) => {
+          const r = await fetchRoku(ip, '/query/device-info', 'GET', SCAN_TIMEOUT_MS);
+          if (!r.ok || !r.text.includes('<device-info>')) return null;
+          const info = parseDeviceInfoXml(r.text);
+          return {
+            ip,
+            name: info.userDeviceName || info.friendlyDeviceName || info.modelName || `Roku (${ip})`,
+            modelName: info.modelName || 'Roku Device',
+            modelNumber: info.modelNumber || '',
+            serialNumber: info.serialNumber || '',
+            powerMode: info.powerMode || 'PowerOn',
+            softwareVersion: info.softwareVersion || '',
+            supportsFindRemote: Boolean(info.supportsFindRemote),
+          };
+        })
+      );
+
+      for (const item of batchResults) {
+        if (item) found.push(item);
+      }
+    }
+
+    res.json({ subnet: prefix, devices: found });
+  });
+
+  app.post('/api/roku/keypress', async (req: Request, res: Response) => {
+    const key = validateEcpKey(req.body?.key);
+    const actionRaw = typeof req.body?.action === 'string' ? req.body.action : 'keypress';
+    const action = actionRaw === 'keydown' || actionRaw === 'keyup' ? actionRaw : 'keypress';
+
+    if (!key) {
+      res.status(400).json({ error: 'Invalid Roku key command.' });
+      return;
+    }
+
+    const rawIps: unknown[] = Array.isArray(req.body?.ips)
+      ? req.body.ips.slice(0, 8)
+      : req.body?.ip
+      ? [req.body.ip]
+      : [];
+
+    const ips = rawIps
+      .map((item) => validatePrivateLanIp(item))
+      .filter((ip): ip is string => Boolean(ip));
+
+    if (ips.length === 0) {
+      res.status(400).json({ error: 'Provide at least one valid private LAN IP address (e.g. 192.168.1.101).' });
+      return;
+    }
+
+    const results = await Promise.all(
+      ips.map(async (ip) => {
+        const result = await fetchRoku(ip, `/${action}/${encodeURIComponent(key)}`, 'POST', COMMAND_TIMEOUT_MS);
+        return { ip, ok: result.ok, status: result.status, elapsedMs: result.elapsedMs, error: result.error };
+      })
+    );
+
+    res.json({ key, action, results });
+  });
+
+  app.post('/api/roku/text', async (req: Request, res: Response) => {
+    const rawText: string =
+      typeof req.body?.text === 'string'
+        ? req.body.text.replace(/[\x00-\x1f\x7f]/g, '')
+        : '';
+    const submit = Boolean(req.body?.submit);
+    if (!rawText || rawText.length > 120) {
+      res.status(400).json({ error: 'Text must be between 1 and 120 printable characters.' });
+      return;
+    }
+
+    const rawIps: unknown[] = Array.isArray(req.body?.ips)
+      ? req.body.ips.slice(0, 8)
+      : req.body?.ip
+      ? [req.body.ip]
+      : [];
+
+    const ips = rawIps
+      .map((item) => validatePrivateLanIp(item))
+      .filter((ip): ip is string => Boolean(ip));
+
+    if (ips.length === 0) {
+      res.status(400).json({ error: 'Provide at least one valid private LAN IP address.' });
+      return;
+    }
+
+    const chars: string[] = Array.from(rawText);
+    const results = await Promise.all(
+      ips.map(async (ip) => {
+        const started = Date.now();
+        for (const ch of chars) {
+          const encoded = encodeURIComponent(ch);
+          const r = await fetchRoku(ip, `/keypress/Lit_${encoded}`, 'POST', COMMAND_TIMEOUT_MS);
+          if (!r.ok) {
+            return { ip, ok: false, elapsedMs: Date.now() - started, error: r.error || `HTTP ${r.status}` };
+          }
+          await sleep(40);
+        }
+        if (submit) {
+          await sleep(60);
+          await fetchRoku(ip, '/keypress/Enter', 'POST', COMMAND_TIMEOUT_MS);
+        }
+        return { ip, ok: true, elapsedMs: Date.now() - started };
+      })
+    );
+
+    res.json({ sentLength: chars.length, submit, results });
+  });
+
+  app.post('/api/roku/launch', async (req: Request, res: Response) => {
+    const appId = validateAppId(req.body?.appId);
+    if (!appId) {
+      res.status(400).json({ error: 'Invalid Roku channel ID.' });
+      return;
+    }
+
+    const rawIps: unknown[] = Array.isArray(req.body?.ips)
+      ? req.body.ips.slice(0, 8)
+      : req.body?.ip
+      ? [req.body.ip]
+      : [];
+
+    const ips = rawIps
+      .map((item) => validatePrivateLanIp(item))
+      .filter((ip): ip is string => Boolean(ip));
+
+    if (ips.length === 0) {
+      res.status(400).json({ error: 'Provide at least one valid private LAN IP address.' });
+      return;
+    }
+
+    const results = await Promise.all(
+      ips.map(async (ip) => {
+        const r = await fetchRoku(ip, `/launch/${encodeURIComponent(appId)}`, 'POST', COMMAND_TIMEOUT_MS);
+        return { ip, ok: r.ok, status: r.status, elapsedMs: r.elapsedMs, error: r.error };
+      })
+    );
+
+    res.json({ appId, results });
+  });
+
+  app.post('/api/roku/macro', async (req: Request, res: Response) => {
+    const rawIps: unknown[] = Array.isArray(req.body?.ips) ? req.body.ips.slice(0, 8) : [];
+    const ips = rawIps
+      .map((item) => validatePrivateLanIp(item))
+      .filter((ip): ip is string => Boolean(ip));
+
+    const rawSteps: unknown[] = Array.isArray(req.body?.steps) ? req.body.steps.slice(0, 15) : [];
+    if (ips.length === 0 || rawSteps.length === 0) {
+      res.status(400).json({ error: 'Provide valid target LAN IPs and at least one macro step.' });
+      return;
+    }
+
+    const validatedSteps: Array<{ type: 'key' | 'launch'; value: string; delayMs: number }> = [];
+    for (const s of rawSteps) {
+      if (typeof s !== 'object' || s === null) continue;
+      const stepObj = s as Record<string, unknown>;
+      const delayMs = Math.min(Math.max(Number(stepObj.delayMs) || 250, 50), 3000);
+      if (stepObj.type === 'key') {
+        const key = validateEcpKey(stepObj.value);
+        if (key) validatedSteps.push({ type: 'key', value: key, delayMs });
+      } else if (stepObj.type === 'launch') {
+        const appId = validateAppId(stepObj.value);
+        if (appId) validatedSteps.push({ type: 'launch', value: appId, delayMs });
+      }
+    }
+
+    if (validatedSteps.length === 0) {
+      res.status(400).json({ error: 'No valid macro steps provided.' });
+      return;
+    }
+
+    const stepOutcomes: Array<{ step: string; succeeded: number; failed: number }> = [];
+    for (const step of validatedSteps) {
+      const endpoint =
+        step.type === 'key'
+          ? `/keypress/${encodeURIComponent(step.value)}`
+          : `/launch/${encodeURIComponent(step.value)}`;
+
+      const outcomes = await Promise.all(
+        ips.map((ip) => fetchRoku(ip, endpoint, 'POST', COMMAND_TIMEOUT_MS))
+      );
+      stepOutcomes.push({
+        step: `${step.type}:${step.value}`,
+        succeeded: outcomes.filter((o) => o.ok).length,
+        failed: outcomes.filter((o) => !o.ok).length,
+      });
+      await sleep(step.delayMs);
+    }
+
+    res.json({ ok: true, ips, stepOutcomes });
+  });
+
+  app.get('/api/roku/status', async (req: Request, res: Response) => {
+    const ip = validatePrivateLanIp(req.query.ip);
+    if (!ip) {
+      res.status(400).json({ error: 'Provide a valid private LAN IP address.' });
+      return;
+    }
+
+    const [infoRes, activeRes, mediaRes] = await Promise.all([
+      fetchRoku(ip, '/query/device-info', 'GET', STATUS_TIMEOUT_MS),
+      fetchRoku(ip, '/query/active-app', 'GET', STATUS_TIMEOUT_MS),
+      fetchRoku(ip, '/query/media-player', 'GET', STATUS_TIMEOUT_MS),
+    ]);
+
+    if (!infoRes.ok) {
+      res.json({
+        ip,
+        reachable: false,
+        elapsedMs: infoRes.elapsedMs,
+        error: infoRes.error || `HTTP ${infoRes.status}`,
+      });
+      return;
+    }
+
+    const deviceInfo = parseDeviceInfoXml(infoRes.text);
+    const activeApp = activeRes.ok ? parseActiveAppXml(activeRes.text) : { name: 'Home Screen' };
+    const mediaPlayer = mediaRes.ok
+      ? parseMediaPlayerXml(mediaRes.text)
+      : { state: 'none', positionMs: 0, durationMs: 0 };
+
+    res.json({
+      ip,
+      reachable: true,
+      elapsedMs: infoRes.elapsedMs,
+      deviceInfo,
+      activeApp,
+      mediaPlayer,
+    });
+  });
+
+  app.get('/api/roku/apps', async (req: Request, res: Response) => {
+    const ip = validatePrivateLanIp(req.query.ip);
+    if (!ip) {
+      res.status(400).json({ error: 'Provide a valid private LAN IP address.' });
+      return;
+    }
+
+    const appsRes = await fetchRoku(ip, '/query/apps', 'GET', STATUS_TIMEOUT_MS);
+    if (!appsRes.ok) {
+      res.status(502).json({ error: appsRes.error || 'Could not reach Roku device.' });
+      return;
+    }
+
+    const apps = parseAppsXml(appsRes.text);
+    res.json({ ip, apps });
+  });
+
+  app.get('/api/roku/icon', async (req: Request, res: Response) => {
+    const ip = validatePrivateLanIp(req.query.ip);
+    const appId = validateAppId(req.query.appId);
+    if (!ip || !appId) {
+      res.status(400).send('Invalid parameters');
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), STATUS_TIMEOUT_MS);
+
+    try {
+      const upstream = await fetch(buildRokuUrl(ip, `/query/icon/${encodeURIComponent(appId)}`), {
+        method: 'GET',
+        redirect: 'error',
+        signal: controller.signal,
+      });
+
+      const contentType = upstream.headers.get('content-type') || '';
+      if (!upstream.ok || !/^image\/(png|jpeg|jpg|webp|gif)/i.test(contentType)) {
+        res.status(404).send('Icon unavailable');
+        return;
+      }
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+    } catch {
+      res.status(404).send('Icon unavailable');
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(__dirname, 'dist');
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const PORT = Number(process.env.PORT) || 2000;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`RokuDeck LAN server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  // Keep port 3000 active for the AI Studio dev preview proxy when running in AI Studio
+  if (process.env.APP_URL && PORT !== 3000 && !isProd) {
+    const previewServer = app.listen(3000, '0.0.0.0', () => {
+      console.log('RokuDeck AI Studio preview listener active on http://0.0.0.0:3000');
+    });
+    previewServer.on('error', () => {
+      // Ignore if port 3000 is already bound
+    });
+  }
+}
+
+createServer().catch((err) => {
+  console.error('Failed to start RokuDeck server:', err);
+  process.exit(1);
+});
