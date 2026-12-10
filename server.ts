@@ -1,10 +1,11 @@
+import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,6 +14,9 @@ const ROKU_ECP_PORT = 8060;
 const COMMAND_TIMEOUT_MS = 2500;
 const STATUS_TIMEOUT_MS = 2200;
 const SCAN_TIMEOUT_MS = 450;
+
+const DATA_DIR = path.resolve(__dirname, 'data');
+const CONFIG_FILE = path.resolve(DATA_DIR, 'config.json');
 
 const ALLOWED_ECP_KEYS = new Set([
   'Home',
@@ -73,6 +77,36 @@ interface ParsedMediaPlayer {
   state: string;
   positionMs: number;
   durationMs: number;
+}
+
+interface StoredDeviceSlot {
+  id: string;
+  slot: 1 | 2 | 3 | 4;
+  name: string;
+  room: string;
+  ip: string;
+  model: string;
+}
+
+interface StoredMacroStep {
+  type: 'key' | 'launch';
+  value: string;
+  label: string;
+  delayMs: number;
+}
+
+interface StoredMacro {
+  id: string;
+  name: string;
+  description: string;
+  targetAll: boolean;
+  steps: StoredMacroStep[];
+}
+
+interface ServerPersistedConfig {
+  devices?: StoredDeviceSlot[];
+  macros?: StoredMacro[];
+  updatedAt?: number;
 }
 
 function decodeXmlEntities(input: string): string {
@@ -154,6 +188,65 @@ function validateEcpKey(rawKey: unknown): string | null {
   return null;
 }
 
+function safeShortString(value: unknown, maxLen: number, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, maxLen);
+  return cleaned || fallback;
+}
+
+function timingSafeMatch(provided: string, expected: string): boolean {
+  const hashA = crypto.createHash('sha256').update(provided).digest();
+  const hashB = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function getConfiguredPasscode(): string {
+  return (process.env.ROKUDECK_PASSCODE || '').trim();
+}
+
+function requirePasscodeIfConfigured(req: Request, res: Response, next: NextFunction): void {
+  const expected = getConfiguredPasscode();
+  if (!expected) {
+    next();
+    return;
+  }
+
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const isIconGet = req.method === 'GET' && req.path === '/api/roku/icon';
+  const queryToken = isIconGet && typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  const provided = bearerToken || queryToken;
+
+  if (!provided || !timingSafeMatch(provided, expected)) {
+    res.status(401).json({ error: 'Relay passcode required.', passcodeRequired: true });
+    return;
+  }
+
+  next();
+}
+
+function readServerConfig(): ServerPersistedConfig {
+  try {
+    if (!fs.existsSync(CONFIG_FILE)) return {};
+    const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (typeof parsed === 'object' && parsed !== null) {
+      return parsed as ServerPersistedConfig;
+    }
+  } catch {
+    // Ignore malformed config file
+  }
+  return {};
+}
+
+function writeServerConfig(config: ServerPersistedConfig): void {
+  if (!CONFIG_FILE.startsWith(DATA_DIR + path.sep)) {
+    throw new Error('Invalid config path');
+  }
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
+}
+
 function buildRokuUrl(ip: string, endpointPath: string): string {
   return `http://${ip}:${ROKU_ECP_PORT}${endpointPath}`;
 }
@@ -171,15 +264,26 @@ async function fetchRoku(
   try {
     const response = await fetch(buildRokuUrl(ip, endpointPath), {
       method,
+      headers: method === 'POST' ? { 'Content-Length': '0' } : undefined,
       redirect: 'error',
       signal: controller.signal,
     });
     const text = await response.text();
+    const cleanText = text.replace(/\s+/g, ' ').trim();
+    let error: string | undefined;
+    if (!response.ok) {
+      if (response.status === 403) {
+        error = `HTTP 403: Blocked by Roku (${cleanText || 'Set Control by mobile apps → Permissive / Enabled'})`;
+      } else {
+        error = `HTTP ${response.status}${cleanText ? `: ${cleanText.slice(0, 80)}` : ''}`;
+      }
+    }
     return {
       ok: response.ok,
       status: response.status,
       text,
       elapsedMs: Date.now() - started,
+      error,
     };
   } catch (err) {
     const message =
@@ -281,7 +385,7 @@ function getLocalLanInterfaces(): Array<{ name: string; address: string; subnetP
   return result;
 }
 
-async function discoverRokusViaSsdp(durationMs = 2200): Promise<string[]> {
+function discoverRokusOnInterface(bindAddress: string | null, durationMs: number): Promise<string[]> {
   return new Promise((resolve) => {
     const discovered = new Set<string>();
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -329,31 +433,61 @@ async function discoverRokusViaSsdp(durationMs = 2200): Promise<string[]> {
       }
     });
 
-    try {
-      socket.bind(0, () => {
-        try {
-          socket.setBroadcast(true);
-          socket.send(ssdpPayload, 0, ssdpPayload.length, 1900, '239.255.255.250');
-          // Send a second probe 400ms later for UDP reliability
-          setTimeout(() => {
-            if (!finished) {
-              try {
-                socket.send(ssdpPayload, 0, ssdpPayload.length, 1900, '239.255.255.250');
-              } catch {
-                // Ignore if socket already closing
-              }
-            }
-          }, 400);
-        } catch {
-          clearTimeout(timer);
-          finish();
+    const sendProbe = () => {
+      try {
+        socket.setBroadcast(true);
+        if (bindAddress) {
+          try {
+            socket.setMulticastInterface(bindAddress);
+          } catch {
+            // Ignore if kernel rejects explicit multicast interface
+          }
         }
-      });
+        socket.send(ssdpPayload, 0, ssdpPayload.length, 1900, '239.255.255.250');
+        setTimeout(() => {
+          if (!finished) {
+            try {
+              socket.send(ssdpPayload, 0, ssdpPayload.length, 1900, '239.255.255.250');
+            } catch {
+              // Ignore if closing
+            }
+          }
+        }, 400);
+      } catch {
+        clearTimeout(timer);
+        finish();
+      }
+    };
+
+    try {
+      if (bindAddress) {
+        socket.bind(0, bindAddress, sendProbe);
+      } else {
+        socket.bind(0, sendProbe);
+      }
     } catch {
       clearTimeout(timer);
       finish();
     }
   });
+}
+
+async function discoverRokusViaSsdp(durationMs = 2200): Promise<string[]> {
+  const lanInterfaces = getLocalLanInterfaces();
+  const bindTargets: Array<string | null> = [
+    null,
+    ...lanInterfaces.map((iface) => iface.address),
+  ];
+
+  const batches = await Promise.all(
+    bindTargets.map((addr) => discoverRokusOnInterface(addr, durationMs))
+  );
+
+  const unique = new Set<string>();
+  for (const ips of batches) {
+    for (const ip of ips) unique.add(ip);
+  }
+  return Array.from(unique);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -368,15 +502,100 @@ async function createServer() {
     const lanInterfaces = getLocalLanInterfaces();
     res.json({
       ok: true,
+      hostname: os.hostname(),
       ecpPort: ROKU_ECP_PORT,
+      passcodeRequired: Boolean(getConfiguredPasscode()),
       lanInterfaces,
       likelyHomeLan: lanInterfaces.some(
-        (iface) => iface.subnetPrefix.startsWith('192.168.') || iface.subnetPrefix.startsWith('10.0.')
+        (iface) => iface.subnetPrefix.startsWith('192.168.') || iface.subnetPrefix.startsWith('10.')
       ),
     });
   });
 
-  app.get('/api/roku/discover', async (_req: Request, res: Response) => {
+  app.get('/api/config', requirePasscodeIfConfigured, (_req: Request, res: Response) => {
+    res.json(readServerConfig());
+  });
+
+  app.put('/api/config', requirePasscodeIfConfigured, (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown>;
+    const nextConfig: ServerPersistedConfig = {
+      ...readServerConfig(),
+      updatedAt: Date.now(),
+    };
+
+    if (Array.isArray(body?.devices) && body.devices.length === 4) {
+      const sanitizedDevices: StoredDeviceSlot[] = [];
+      for (let idx = 0; idx < 4; idx++) {
+        const raw = body.devices[idx] as Record<string, unknown> | undefined;
+        const slot = (idx + 1) as 1 | 2 | 3 | 4;
+        const ip = validatePrivateLanIp(raw?.ip) || `192.168.1.${101 + idx}`;
+        sanitizedDevices.push({
+          id: safeShortString(raw?.id, 24, `roku-${slot}`),
+          slot,
+          name: safeShortString(raw?.name, 40, `Roku Ultra ${slot}`),
+          room: safeShortString(raw?.room, 24, `Room ${slot}`),
+          ip,
+          model: safeShortString(raw?.model, 48, 'Roku Ultra'),
+        });
+      }
+      nextConfig.devices = sanitizedDevices;
+    }
+
+    if (Array.isArray(body?.macros)) {
+      const sanitizedMacros: StoredMacro[] = [];
+      for (const rawMacro of body.macros.slice(0, 20)) {
+        if (typeof rawMacro !== 'object' || rawMacro === null) continue;
+        const m = rawMacro as Record<string, unknown>;
+        const rawSteps = Array.isArray(m.steps) ? m.steps.slice(0, 15) : [];
+        const validSteps: StoredMacroStep[] = [];
+        for (const rawStep of rawSteps) {
+          if (typeof rawStep !== 'object' || rawStep === null) continue;
+          const s = rawStep as Record<string, unknown>;
+          const delayMs = Math.min(Math.max(Number(s.delayMs) || 250, 50), 3000);
+          if (s.type === 'key') {
+            const key = validateEcpKey(s.value);
+            if (key) {
+              validSteps.push({
+                type: 'key',
+                value: key,
+                label: safeShortString(s.label, 32, key),
+                delayMs,
+              });
+            }
+          } else if (s.type === 'launch') {
+            const appId = validateAppId(s.value);
+            if (appId) {
+              validSteps.push({
+                type: 'launch',
+                value: appId,
+                label: safeShortString(s.label, 32, `Launch ${appId}`),
+                delayMs,
+              });
+            }
+          }
+        }
+        if (validSteps.length > 0) {
+          sanitizedMacros.push({
+            id: safeShortString(m.id, 36, `macro-${sanitizedMacros.length + 1}`),
+            name: safeShortString(m.name, 40, 'Custom Macro'),
+            description: safeShortString(m.description, 100, 'Custom Roku routine'),
+            targetAll: Boolean(m.targetAll),
+            steps: validSteps,
+          });
+        }
+      }
+      nextConfig.macros = sanitizedMacros;
+    }
+
+    try {
+      writeServerConfig(nextConfig);
+      res.json({ ok: true, config: nextConfig });
+    } catch {
+      res.status(500).json({ error: 'Could not persist configuration on server.' });
+    }
+  });
+
+  app.get('/api/roku/discover', requirePasscodeIfConfigured, async (_req: Request, res: Response) => {
     const ips = await discoverRokusViaSsdp(2200);
     const devices = await Promise.all(
       ips.map(async (ip) => {
@@ -401,7 +620,7 @@ async function createServer() {
     });
   });
 
-  app.post('/api/roku/scan', async (req: Request, res: Response) => {
+  app.post('/api/roku/scan', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
     const prefix = validateSubnetPrefix(req.body?.subnet);
     if (!prefix) {
       res.status(400).json({ error: 'Provide a valid private LAN /24 prefix (e.g. 192.168.1 or 10.0.0).' });
@@ -453,7 +672,7 @@ async function createServer() {
     res.json({ subnet: prefix, devices: found });
   });
 
-  app.post('/api/roku/keypress', async (req: Request, res: Response) => {
+  app.post('/api/roku/keypress', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
     const key = validateEcpKey(req.body?.key);
     const actionRaw = typeof req.body?.action === 'string' ? req.body.action : 'keypress';
     const action = actionRaw === 'keydown' || actionRaw === 'keyup' ? actionRaw : 'keypress';
@@ -488,7 +707,7 @@ async function createServer() {
     res.json({ key, action, results });
   });
 
-  app.post('/api/roku/text', async (req: Request, res: Response) => {
+  app.post('/api/roku/text', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
     const rawText: string =
       typeof req.body?.text === 'string'
         ? req.body.text.replace(/[\x00-\x1f\x7f]/g, '')
@@ -537,7 +756,7 @@ async function createServer() {
     res.json({ sentLength: chars.length, submit, results });
   });
 
-  app.post('/api/roku/launch', async (req: Request, res: Response) => {
+  app.post('/api/roku/launch', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
     const appId = validateAppId(req.body?.appId);
     if (!appId) {
       res.status(400).json({ error: 'Invalid Roku channel ID.' });
@@ -569,7 +788,7 @@ async function createServer() {
     res.json({ appId, results });
   });
 
-  app.post('/api/roku/macro', async (req: Request, res: Response) => {
+  app.post('/api/roku/macro', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
     const rawIps: unknown[] = Array.isArray(req.body?.ips) ? req.body.ips.slice(0, 8) : [];
     const ips = rawIps
       .map((item) => validatePrivateLanIp(item))
@@ -621,7 +840,7 @@ async function createServer() {
     res.json({ ok: true, ips, stepOutcomes });
   });
 
-  app.get('/api/roku/status', async (req: Request, res: Response) => {
+  app.get('/api/roku/status', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
     const ip = validatePrivateLanIp(req.query.ip);
     if (!ip) {
       res.status(400).json({ error: 'Provide a valid private LAN IP address.' });
@@ -660,7 +879,7 @@ async function createServer() {
     });
   });
 
-  app.get('/api/roku/apps', async (req: Request, res: Response) => {
+  app.get('/api/roku/apps', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
     const ip = validatePrivateLanIp(req.query.ip);
     if (!ip) {
       res.status(400).json({ error: 'Provide a valid private LAN IP address.' });
@@ -677,7 +896,7 @@ async function createServer() {
     res.json({ ip, apps });
   });
 
-  app.get('/api/roku/icon', async (req: Request, res: Response) => {
+  app.get('/api/roku/icon', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
     const ip = validatePrivateLanIp(req.query.ip);
     const appId = validateAppId(req.query.appId);
     if (!ip || !appId) {
@@ -732,7 +951,7 @@ async function createServer() {
 
   const PORT = Number(process.env.PORT) || 2000;
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RokuDeck LAN server listening on http://0.0.0.0:${PORT}`);
+    console.log(`RokuDeck LAN relay server listening on http://0.0.0.0:${PORT}`);
   });
 
   // Keep port 3000 active for the AI Studio dev preview proxy when running in AI Studio

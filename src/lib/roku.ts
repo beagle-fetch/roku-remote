@@ -136,6 +136,29 @@ export const DEFAULT_MACROS: RokuMacro[] = [
   },
 ];
 
+// In-memory passcode token (never written to localStorage)
+let activeRelayPasscode = '';
+
+export function setRelayPasscode(passcode: string): void {
+  activeRelayPasscode = passcode.trim();
+}
+
+export function getRelayIconUrl(ip: string, appId: string): string {
+  const params = new URLSearchParams({ ip, appId });
+  if (activeRelayPasscode) {
+    params.set('token', activeRelayPasscode);
+  }
+  return `/api/roku/icon?${params.toString()}`;
+}
+
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  if (activeRelayPasscode) {
+    headers.Authorization = `Bearer ${activeRelayPasscode}`;
+  }
+  return headers;
+}
+
 export function isPrivateLanIp(raw: string): boolean {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw.trim());
   if (!match) return false;
@@ -150,7 +173,9 @@ let audioCtx: AudioContext | null = null;
 export function playTactileClick(accent = false): void {
   if (typeof window === 'undefined') return;
   try {
-    const AudioContextCtor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioContextCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioContextCtor) return;
     if (!audioCtx) audioCtx = new AudioContextCtor();
     if (audioCtx.state === 'suspended') {
@@ -172,17 +197,73 @@ export function playTactileClick(accent = false): void {
   }
 }
 
-export async function fetchServerHealth(): Promise<{
+export interface ServerHealthInfo {
   ok: boolean;
+  hostname?: string;
+  passcodeRequired: boolean;
   lanInterfaces: LanInterfaceInfo[];
   likelyHomeLan: boolean;
-}> {
+}
+
+export async function fetchServerHealth(): Promise<ServerHealthInfo> {
   try {
     const res = await fetch('/api/health');
-    if (!res.ok) return { ok: false, lanInterfaces: [], likelyHomeLan: false };
+    if (!res.ok) {
+      return { ok: false, passcodeRequired: false, lanInterfaces: [], likelyHomeLan: false };
+    }
     return await res.json();
   } catch {
-    return { ok: false, lanInterfaces: [], likelyHomeLan: false };
+    return { ok: false, passcodeRequired: false, lanInterfaces: [], likelyHomeLan: false };
+  }
+}
+
+export async function fetchServerConfig(): Promise<{
+  unauthorized?: boolean;
+  devices?: Array<{
+    id: string;
+    slot: 1 | 2 | 3 | 4;
+    name: string;
+    room: string;
+    ip: string;
+    model: string;
+  }>;
+  macros?: RokuMacro[];
+}> {
+  try {
+    const res = await fetch('/api/config', { headers: buildAuthHeaders() });
+    if (res.status === 401) return { unauthorized: true };
+    if (!res.ok) return {};
+    return await res.json();
+  } catch {
+    return {};
+  }
+}
+
+export async function saveServerConfig(
+  devices: RokuDevice[],
+  macros: RokuMacro[]
+): Promise<{ ok: boolean; unauthorized?: boolean }> {
+  try {
+    const payload = {
+      devices: devices.map((d) => ({
+        id: d.id,
+        slot: d.slot,
+        name: d.name,
+        room: d.room,
+        ip: d.ip,
+        model: d.model,
+      })),
+      macros,
+    };
+    const res = await fetch('/api/config', {
+      method: 'PUT',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) return { ok: false, unauthorized: true };
+    return { ok: res.ok };
+  } catch {
+    return { ok: false };
   }
 }
 
@@ -190,9 +271,10 @@ export async function discoverLanRokus(): Promise<{
   devices: DiscoveredRoku[];
   lanInterfaces: LanInterfaceInfo[];
 }> {
-  const res = await fetch('/api/roku/discover');
-  if (!res.ok) throw new Error('Discovery request failed');
-  return await res.json();
+  const res = await fetch('/api/roku/discover', { headers: buildAuthHeaders() });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Discovery request failed');
+  return data;
 }
 
 export async function scanLanSubnet(subnet: string): Promise<{
@@ -201,7 +283,7 @@ export async function scanLanSubnet(subnet: string): Promise<{
 }> {
   const res = await fetch('/api/roku/scan', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ subnet }),
   });
   const data = await res.json();
@@ -224,7 +306,9 @@ export async function probeDeviceStatus(ip: string): Promise<{
   activeApp?: { id?: string; name: string };
   mediaPlayer?: { state: string; positionMs: number; durationMs: number };
 }> {
-  const res = await fetch(`/api/roku/status?ip=${encodeURIComponent(ip)}`);
+  const res = await fetch(`/api/roku/status?ip=${encodeURIComponent(ip)}`, {
+    headers: buildAuthHeaders(),
+  });
   const data = await res.json();
   if (!res.ok) {
     return { reachable: false, elapsedMs: 0, error: data.error || 'Status check failed' };
@@ -233,9 +317,11 @@ export async function probeDeviceStatus(ip: string): Promise<{
 }
 
 export async function fetchDeviceApps(ip: string): Promise<RokuChannel[]> {
-  const res = await fetch(`/api/roku/apps?ip=${encodeURIComponent(ip)}`);
-  if (!res.ok) throw new Error('Could not fetch installed channels');
+  const res = await fetch(`/api/roku/apps?ip=${encodeURIComponent(ip)}`, {
+    headers: buildAuthHeaders(),
+  });
   const data = await res.json();
+  if (!res.ok) throw new Error(data.error || 'Could not fetch installed channels');
   const palette = ['#8B5CF6', '#3B82F6', '#10B981', '#F59E0B', '#EC4899', '#06B6D4', '#EF4444'];
   return (data.apps || []).map((app: { id: string; name: string; version?: string }, idx: number) => {
     const known = DEFAULT_CHANNELS.find((c) => c.id === app.id);
@@ -262,7 +348,9 @@ export interface SendCommandOutcome {
   succeededCount: number;
   failedCount: number;
   avgMs: number;
+  statusCode?: number;
   error?: string;
+  unauthorized?: boolean;
 }
 
 export async function sendKeyCommand(
@@ -274,45 +362,23 @@ export async function sendKeyCommand(
     return { ok: true, mode, succeededCount: ips.length, failedCount: 0, avgMs: 12 };
   }
 
-  if (mode === 'direct') {
-    const started = Date.now();
-    try {
-      await Promise.all(
-        ips.map((ip) =>
-          fetch(`http://${ip}:${ROKU_ECP_PORT}/keypress/${encodeURIComponent(key)}`, {
-            method: 'POST',
-            mode: 'no-cors',
-          })
-        )
-      );
-      return {
-        ok: true,
-        mode,
-        succeededCount: ips.length,
-        failedCount: 0,
-        avgMs: Date.now() - started,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        mode,
-        succeededCount: 0,
-        failedCount: ips.length,
-        avgMs: Date.now() - started,
-        error:
-          err instanceof Error
-            ? `${err.message} (HTTPS pages block direct HTTP LAN calls — use LAN Server Relay on your home network)`
-            : 'Direct browser ECP blocked',
-      };
-    }
-  }
-
   const res = await fetch('/api/roku/keypress', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ ips, key }),
   });
   const data = await res.json();
+  if (res.status === 401) {
+    return {
+      ok: false,
+      mode,
+      succeededCount: 0,
+      failedCount: ips.length,
+      avgMs: 0,
+      unauthorized: true,
+      error: 'Passcode required',
+    };
+  }
   if (!res.ok) {
     return {
       ok: false,
@@ -323,7 +389,8 @@ export async function sendKeyCommand(
       error: data.error || 'Relay request failed',
     };
   }
-  const results: Array<{ ok: boolean; elapsedMs: number; error?: string }> = data.results || [];
+  const results: Array<{ ok: boolean; status?: number; elapsedMs: number; error?: string }> =
+    data.results || [];
   const succeeded = results.filter((r) => r.ok);
   const failed = results.filter((r) => !r.ok);
   const avgMs = results.length
@@ -335,7 +402,8 @@ export async function sendKeyCommand(
     succeededCount: succeeded.length,
     failedCount: failed.length,
     avgMs,
-    error: failed[0]?.error,
+    statusCode: failed[0]?.status || succeeded[0]?.status,
+    error: failed[0]?.error || (failed[0]?.status ? `HTTP ${failed[0].status}` : undefined),
   };
 }
 
@@ -349,50 +417,23 @@ export async function sendTextCommand(
     return { ok: true, mode, succeededCount: ips.length, failedCount: 0, avgMs: 24 };
   }
 
-  if (mode === 'direct') {
-    const started = Date.now();
-    try {
-      const chars = Array.from(text.slice(0, 120));
-      for (const ch of chars) {
-        await Promise.all(
-          ips.map((ip) =>
-            fetch(`http://${ip}:${ROKU_ECP_PORT}/keypress/Lit_${encodeURIComponent(ch)}`, {
-              method: 'POST',
-              mode: 'no-cors',
-            })
-          )
-        );
-        await new Promise((r) => setTimeout(r, 40));
-      }
-      if (submit) {
-        await Promise.all(
-          ips.map((ip) =>
-            fetch(`http://${ip}:${ROKU_ECP_PORT}/keypress/Enter`, {
-              method: 'POST',
-              mode: 'no-cors',
-            })
-          )
-        );
-      }
-      return { ok: true, mode, succeededCount: ips.length, failedCount: 0, avgMs: Date.now() - started };
-    } catch (err) {
-      return {
-        ok: false,
-        mode,
-        succeededCount: 0,
-        failedCount: ips.length,
-        avgMs: Date.now() - started,
-        error: err instanceof Error ? err.message : 'Direct text entry failed',
-      };
-    }
-  }
-
   const res = await fetch('/api/roku/text', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ ips, text, submit }),
   });
   const data = await res.json();
+  if (res.status === 401) {
+    return {
+      ok: false,
+      mode,
+      succeededCount: 0,
+      failedCount: ips.length,
+      avgMs: 0,
+      unauthorized: true,
+      error: 'Passcode required',
+    };
+  }
   if (!res.ok) {
     return { ok: false, mode, succeededCount: 0, failedCount: ips.length, avgMs: 0, error: data.error };
   }
@@ -421,36 +462,23 @@ export async function sendLaunchCommand(
     return { ok: true, mode, succeededCount: ips.length, failedCount: 0, avgMs: 18 };
   }
 
-  if (mode === 'direct') {
-    const started = Date.now();
-    try {
-      await Promise.all(
-        ips.map((ip) =>
-          fetch(`http://${ip}:${ROKU_ECP_PORT}/launch/${encodeURIComponent(appId)}`, {
-            method: 'POST',
-            mode: 'no-cors',
-          })
-        )
-      );
-      return { ok: true, mode, succeededCount: ips.length, failedCount: 0, avgMs: Date.now() - started };
-    } catch (err) {
-      return {
-        ok: false,
-        mode,
-        succeededCount: 0,
-        failedCount: ips.length,
-        avgMs: Date.now() - started,
-        error: err instanceof Error ? err.message : 'Direct launch failed',
-      };
-    }
-  }
-
   const res = await fetch('/api/roku/launch', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ ips, appId }),
   });
   const data = await res.json();
+  if (res.status === 401) {
+    return {
+      ok: false,
+      mode,
+      succeededCount: 0,
+      failedCount: ips.length,
+      avgMs: 0,
+      unauthorized: true,
+      error: 'Passcode required',
+    };
+  }
   if (!res.ok) {
     return { ok: false, mode, succeededCount: 0, failedCount: ips.length, avgMs: 0, error: data.error };
   }
@@ -479,39 +507,24 @@ export async function runMacroCommand(
     return { ok: true, mode, succeededCount: ips.length, failedCount: 0, avgMs: 32 };
   }
 
-  if (mode === 'direct') {
-    const started = Date.now();
-    try {
-      for (const step of steps) {
-        const endpoint =
-          step.type === 'key'
-            ? `/keypress/${encodeURIComponent(step.value)}`
-            : `/launch/${encodeURIComponent(step.value)}`;
-        await Promise.all(
-          ips.map((ip) => fetch(`http://${ip}:${ROKU_ECP_PORT}${endpoint}`, { method: 'POST', mode: 'no-cors' }))
-        );
-        await new Promise((r) => setTimeout(r, step.delayMs));
-      }
-      return { ok: true, mode, succeededCount: ips.length, failedCount: 0, avgMs: Date.now() - started };
-    } catch (err) {
-      return {
-        ok: false,
-        mode,
-        succeededCount: 0,
-        failedCount: ips.length,
-        avgMs: Date.now() - started,
-        error: err instanceof Error ? err.message : 'Direct macro failed',
-      };
-    }
-  }
-
   const started = Date.now();
   const res = await fetch('/api/roku/macro', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ ips, steps }),
   });
   const data = await res.json();
+  if (res.status === 401) {
+    return {
+      ok: false,
+      mode,
+      succeededCount: 0,
+      failedCount: ips.length,
+      avgMs: 0,
+      unauthorized: true,
+      error: 'Passcode required',
+    };
+  }
   if (!res.ok) {
     return { ok: false, mode, succeededCount: 0, failedCount: ips.length, avgMs: 0, error: data.error };
   }
@@ -524,6 +537,6 @@ export async function runMacroCommand(
     succeededCount: totalSucceeded > 0 ? ips.length : 0,
     failedCount: totalFailed > 0 ? Math.min(ips.length, totalFailed) : 0,
     avgMs: Date.now() - started,
-    error: totalSucceeded === 0 ? 'No Roku devices responded on the LAN' : undefined,
+    error: totalSucceeded === 0 ? 'No Roku devices responded on the server LAN' : undefined,
   };
 }

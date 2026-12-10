@@ -11,6 +11,8 @@ import type {
 interface SetupViewProps {
   devices: RokuDevice[];
   transportMode: TransportMode;
+  serverHostname?: string;
+  configSynced: boolean;
   lanInterfaces: LanInterfaceInfo[];
   discovered: DiscoveredRoku[];
   discovering: boolean;
@@ -30,6 +32,8 @@ interface SetupViewProps {
 export function SetupView({
   devices,
   transportMode,
+  serverHostname,
+  configSynced,
   lanInterfaces,
   discovered,
   discovering,
@@ -53,10 +57,10 @@ export function SetupView({
       <div className="flex flex-col gap-4 border-b border-white/[0.08] pb-5 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="font-display text-2xl font-semibold tracking-tight text-white">
-            LAN Setup & Discovery
+            Server Relay & LAN Setup
           </h1>
           <p className="mt-1 text-sm text-zinc-400">
-            Assign your 4 Roku Ultra IP addresses on your home network, discover devices via SSDP, or scan your local subnet.
+            All commands relay through this server to your 4 Roku Ultras on its local LAN—your browser can connect from anywhere.
           </p>
         </div>
 
@@ -83,37 +87,38 @@ export function SetupView({
       {/* Transport Mode Selection */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-display text-base font-semibold text-white">Connection Mode</h2>
-          {lanInterfaces.length > 0 && (
-            <span className="font-mono text-xs tabular-nums text-zinc-400">
-              Server NIC: {lanInterfaces.map((i) => `${i.name} (${i.address})`).join(' · ')}
+          <h2 className="font-display text-base font-semibold text-white">Relay Architecture</h2>
+          <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-zinc-400">
+            {serverHostname && <span>Host: {serverHostname}</span>}
+            {lanInterfaces.length > 0 && (
+              <>
+                {serverHostname && <span aria-hidden="true">·</span>}
+                <span>LAN: {lanInterfaces.map((i) => `${i.name} (${i.address})`).join(', ')}</span>
+              </>
+            )}
+            <span aria-hidden="true">·</span>
+            <span className={configSynced ? 'text-emerald-400' : 'text-zinc-500'}>
+              {configSynced ? 'Saved on server' : 'Syncing…'}
             </span>
-          )}
+          </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {(
             [
               {
                 id: 'relay',
-                title: 'LAN Server Relay',
-                subtitle: 'Recommended when running on your home LAN',
+                title: 'Server Relay (Default)',
+                subtitle: 'Browser → This Server → Roku Ultra LAN (Port 8060)',
                 detail:
-                  'Routes Roku ECP commands through this app server on port 8060. Supports automatic SSDP discovery, subnet scanning, installed app lists, and live power/channel status.',
-              },
-              {
-                id: 'direct',
-                title: 'Direct Browser ECP',
-                subtitle: 'One-way POST from browser to Roku',
-                detail:
-                  'Sends fire-and-forget POST keypresses directly from your browser to http://<roku-ip>:8060. Best used over a local HTTP LAN page when no relay is running.',
+                  'Your browser never talks directly to the Rokus, so you can control all 4 units remotely over VPN, Tailscale, or port-forward while the server handles LAN ECP traffic, SSDP discovery, and shared device config.',
               },
               {
                 id: 'practice',
                 title: 'Practice Mode',
-                subtitle: 'Test all 4 remotes without LAN access',
+                subtitle: 'Simulated 4-Roku sandbox',
                 detail:
-                  'Simulates four responsive Roku Ultra units locally so you can test the remote layout, macros, keyboard entry, and quad-deck controls from anywhere.',
+                  'Simulates four responsive Roku Ultra units locally in your browser so you can test the remote layout, macros, keyboard entry, and quad-deck controls without sending LAN traffic.',
               },
             ] as const
           ).map((mode) => {

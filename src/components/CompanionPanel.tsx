@@ -10,6 +10,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { getRelayIconUrl } from '../lib/roku';
 import type { RokuChannel, RokuKey, RokuMacro, TransportMode } from '../types/roku';
 
 interface CompanionPanelProps {
@@ -306,12 +307,11 @@ export function CompanionPanel({
           </button>
         </div>
 
-        <div className="mt-3 grid grid-cols-3 gap-1 rounded-lg bg-[#0B0D11] p-1 border border-white/[0.06]">
+        <div className="mt-3 grid grid-cols-2 gap-1 rounded-lg bg-[#0B0D11] p-1 border border-white/[0.06]">
           {(
             [
-              { id: 'relay', label: 'LAN Relay' },
-              { id: 'direct', label: 'Direct ECP' },
-              { id: 'practice', label: 'Practice' },
+              { id: 'relay', label: 'Server Relay' },
+              { id: 'practice', label: 'Practice Mode' },
             ] as const
           ).map((m) => (
             <button
@@ -353,7 +353,7 @@ function ChannelBadge({
   if (channel.fromDevice && activeDeviceIp && transportMode === 'relay' && !imgFailed) {
     return (
       <img
-        src={`/api/roku/icon?ip=${encodeURIComponent(activeDeviceIp)}&appId=${encodeURIComponent(channel.id)}`}
+        src={getRelayIconUrl(activeDeviceIp, channel.id)}
         alt={channel.name}
         referrerPolicy="no-referrer"
         onError={() => setImgFailed(true)}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Lock } from 'lucide-react';
 import { ChannelsView } from './components/ChannelsView';
 import { CompanionPanel } from './components/CompanionPanel';
 import { DeviceSidebar, type TargetScope } from './components/DeviceSidebar';
@@ -12,15 +13,18 @@ import {
   DEFAULT_MACROS,
   discoverLanRokus,
   fetchDeviceApps,
+  fetchServerConfig,
   fetchServerHealth,
   isPrivateLanIp,
   playTactileClick,
   probeDeviceStatus,
   runMacroCommand,
+  saveServerConfig,
   scanLanSubnet,
   sendKeyCommand,
   sendLaunchCommand,
   sendTextCommand,
+  setRelayPasscode,
 } from './lib/roku';
 import type {
   CommandFeedback,
@@ -78,12 +82,7 @@ function loadStoredPrefs(): StoredPrefs {
       const parsed = JSON.parse(raw);
       return {
         activeDeviceId: typeof parsed.activeDeviceId === 'string' ? parsed.activeDeviceId : 'roku-1',
-        transportMode:
-          parsed.transportMode === 'relay' ||
-          parsed.transportMode === 'direct' ||
-          parsed.transportMode === 'practice'
-            ? parsed.transportMode
-            : 'relay',
+        transportMode: parsed.transportMode === 'practice' ? 'practice' : 'relay',
         keyboardEnabled: typeof parsed.keyboardEnabled === 'boolean' ? parsed.keyboardEnabled : true,
         soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
       };
@@ -119,14 +118,75 @@ export default function App() {
   const [probingId, setProbingId] = useState<string | null>(null);
   const [syncingApps, setSyncingApps] = useState(false);
 
+  const [serverHostname, setServerHostname] = useState<string | undefined>(undefined);
   const [lanInterfaces, setLanInterfaces] = useState<LanInterfaceInfo[]>([]);
   const [discovered, setDiscovered] = useState<DiscoveredRoku[]>([]);
   const [discovering, setDiscovering] = useState(false);
   const [scanningSubnet, setScanningSubnet] = useState(false);
   const [discoveryMessage, setDiscoveryMessage] = useState<string | null>(null);
 
+  const [configLoadedFromServer, setConfigLoadedFromServer] = useState(false);
+  const [configSynced, setConfigSynced] = useState(false);
+  const [passcodeLocked, setPasscodeLocked] = useState(false);
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [passcodeError, setPasscodeError] = useState<string | null>(null);
+
   const keyFlashTimer = useRef<number | null>(null);
 
+  const hydrateFromServer = useCallback(async () => {
+    const serverCfg = await fetchServerConfig();
+    if (serverCfg.unauthorized) {
+      setPasscodeLocked(true);
+      return false;
+    }
+
+    setPasscodeLocked(false);
+    setPasscodeError(null);
+
+    if (serverCfg.devices && serverCfg.devices.length === 4) {
+      setDevices((prev) =>
+        serverCfg.devices!.map((srv, idx) => {
+          const existing = prev[idx] || DEFAULT_DEVICES[idx];
+          return {
+            ...existing,
+            id: srv.id,
+            slot: srv.slot,
+            name: srv.name,
+            room: srv.room,
+            ip: srv.ip,
+            model: srv.model,
+          };
+        })
+      );
+    }
+
+    if (serverCfg.macros && serverCfg.macros.length > 0) {
+      setMacros(serverCfg.macros);
+    }
+
+    setConfigLoadedFromServer(true);
+    setConfigSynced(true);
+    return true;
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    fetchServerHealth().then(async (health) => {
+      if (!active) return;
+      if (health.hostname) setServerHostname(health.hostname);
+      if (health.lanInterfaces) setLanInterfaces(health.lanInterfaces);
+      if (health.passcodeRequired) {
+        setPasscodeLocked(true);
+        return;
+      }
+      await hydrateFromServer();
+    });
+    return () => {
+      active = false;
+    };
+  }, [hydrateFromServer]);
+
+  // Local mirror for quick startup
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_DEVICES_KEY, JSON.stringify(devices));
@@ -157,13 +217,38 @@ export default function App() {
     }
   }, [activeDeviceId, transportMode, keyboardEnabled, soundEnabled]);
 
+  // Persist device slots & macros back to the relay server so off-LAN clients share one config
+  const deviceConfigSignature = useMemo(
+    () =>
+      JSON.stringify({
+        devices: devices.map((d) => ({
+          id: d.id,
+          slot: d.slot,
+          name: d.name,
+          room: d.room,
+          ip: d.ip,
+          model: d.model,
+        })),
+        macros,
+      }),
+    [devices, macros]
+  );
+
   useEffect(() => {
-    fetchServerHealth().then((health) => {
-      if (health.lanInterfaces) {
-        setLanInterfaces(health.lanInterfaces);
-      }
-    });
-  }, []);
+    if (!configLoadedFromServer || passcodeLocked) return;
+    setConfigSynced(false);
+    const timer = window.setTimeout(() => {
+      saveServerConfig(devices, macros).then((res) => {
+        if (res.unauthorized) {
+          setPasscodeLocked(true);
+          return;
+        }
+        setConfigSynced(res.ok);
+      });
+    }, 450);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deviceConfigSignature, configLoadedFromServer, passcodeLocked]);
 
   const activeDevice = useMemo(
     () => devices.find((d) => d.id === activeDeviceId) || devices[0],
@@ -281,6 +366,10 @@ export default function App() {
 
       const ips = validTargets.map((d) => d.ip);
       const outcome = await sendKeyCommand(ips, key, transportMode);
+      if (outcome.unauthorized) {
+        setPasscodeLocked(true);
+        return;
+      }
 
       if (outcome.ok) {
         applyLocalStateEffect(
@@ -290,12 +379,13 @@ export default function App() {
       }
 
       if (transportMode === 'relay') {
+        const respondedOverHttp = (outcome.statusCode || 0) > 0;
         setDevices((prev) =>
           prev.map((d) =>
             ips.includes(d.ip)
               ? {
                   ...d,
-                  reachable: outcome.ok ? true : false,
+                  reachable: outcome.ok || respondedOverHttp ? true : false,
                   lastError: outcome.ok ? undefined : outcome.error,
                 }
               : d
@@ -307,19 +397,11 @@ export default function App() {
         id: Date.now(),
         label: displayLabel,
         targets: validTargets.map((d) => d.room),
-        status: !outcome.ok
-          ? 'error'
-          : outcome.mode === 'practice'
-          ? 'simulated'
-          : outcome.mode === 'direct'
-          ? 'direct'
-          : 'ok',
+        status: !outcome.ok ? 'error' : outcome.mode === 'practice' ? 'simulated' : 'ok',
         detail: !outcome.ok
-          ? outcome.error || 'Unreachable'
+          ? outcome.error || 'No response from Roku'
           : outcome.mode === 'practice'
           ? `Simulated (${validTargets.length})`
-          : outcome.mode === 'direct'
-          ? `Direct POST (${validTargets.length})`
           : `${outcome.succeededCount}/${validTargets.length} OK · ${outcome.avgMs}ms`,
         timestamp: Date.now(),
       });
@@ -341,17 +423,15 @@ export default function App() {
       try {
         const ips = targetDevices.map((d) => d.ip).filter(isPrivateLanIp);
         const outcome = await sendTextCommand(ips, text, submit, transportMode);
+        if (outcome.unauthorized) {
+          setPasscodeLocked(true);
+          return;
+        }
         setFeedback({
           id: Date.now(),
           label: `Typed "${text.slice(0, 18)}${text.length > 18 ? '…' : ''}"`,
           targets: targetDevices.map((d) => d.room),
-          status: !outcome.ok
-            ? 'error'
-            : outcome.mode === 'practice'
-            ? 'simulated'
-            : outcome.mode === 'direct'
-            ? 'direct'
-            : 'ok',
+          status: !outcome.ok ? 'error' : outcome.mode === 'practice' ? 'simulated' : 'ok',
           detail: !outcome.ok
             ? outcome.error || 'Failed'
             : outcome.mode === 'practice'
@@ -372,6 +452,10 @@ export default function App() {
       const validTargets = targets.filter((d) => isPrivateLanIp(d.ip));
       const ips = validTargets.map((d) => d.ip);
       const outcome = await sendLaunchCommand(ips, channel.id, transportMode);
+      if (outcome.unauthorized) {
+        setPasscodeLocked(true);
+        return;
+      }
 
       if (outcome.ok) {
         applyLocalStateEffect(
@@ -384,19 +468,11 @@ export default function App() {
         id: Date.now(),
         label: `Launch ${channel.name}`,
         targets: validTargets.map((d) => d.room),
-        status: !outcome.ok
-          ? 'error'
-          : outcome.mode === 'practice'
-          ? 'simulated'
-          : outcome.mode === 'direct'
-          ? 'direct'
-          : 'ok',
+        status: !outcome.ok ? 'error' : outcome.mode === 'practice' ? 'simulated' : 'ok',
         detail: !outcome.ok
           ? outcome.error || 'Unreachable'
           : outcome.mode === 'practice'
           ? `Simulated (${validTargets.length})`
-          : outcome.mode === 'direct'
-          ? `Direct Launch (${validTargets.length})`
           : `${outcome.succeededCount}/${validTargets.length} OK · ${outcome.avgMs}ms`,
         timestamp: Date.now(),
       });
@@ -413,6 +489,10 @@ export default function App() {
         const validTargets = targets.filter((d) => isPrivateLanIp(d.ip));
         const ips = validTargets.map((d) => d.ip);
         const outcome = await runMacroCommand(ips, macro.steps, transportMode);
+        if (outcome.unauthorized) {
+          setPasscodeLocked(true);
+          return;
+        }
 
         if (outcome.ok) {
           for (const step of macro.steps) {
@@ -437,13 +517,7 @@ export default function App() {
           id: Date.now(),
           label: `Macro: ${macro.name}`,
           targets: validTargets.map((d) => d.room),
-          status: !outcome.ok
-            ? 'error'
-            : outcome.mode === 'practice'
-            ? 'simulated'
-            : outcome.mode === 'direct'
-            ? 'direct'
-            : 'ok',
+          status: !outcome.ok ? 'error' : outcome.mode === 'practice' ? 'simulated' : 'ok',
           detail: !outcome.ok
             ? outcome.error || 'Unreachable'
             : outcome.mode === 'practice'
@@ -471,7 +545,7 @@ export default function App() {
               ...d,
               reachable: false,
               lastCheckedAt: Date.now(),
-              lastError: status.error || 'Device unreachable on LAN',
+              lastError: status.error || 'Device unreachable from server',
             };
           }
           const powerRaw = status.deviceInfo?.powerMode;
@@ -552,15 +626,15 @@ export default function App() {
       setDiscovered(res.devices || []);
       if (res.devices.length === 0) {
         setDiscoveryMessage(
-          'No Roku Ultra devices replied to SSDP on this server network. If you are viewing a hosted preview, run RokuDeck locally on your home LAN or switch to Practice Mode to test controls.'
+          'No Roku devices replied to SSDP on this server’s LAN interfaces. Try the /24 subnet scanner below using your Roku subnet (e.g. 192.168.1).'
         );
       } else {
         setDiscoveryMessage(
-          `Found ${res.devices.length} Roku device${res.devices.length === 1 ? '' : 's'} on your LAN. Assign each one to Slots 1–4 below.`
+          `Found ${res.devices.length} Roku device${res.devices.length === 1 ? '' : 's'} on the server LAN. Assign each one to Slots 1–4 below.`
         );
       }
-    } catch {
-      setDiscoveryMessage('LAN discovery failed. Verify the server is running on your local network.');
+    } catch (err) {
+      setDiscoveryMessage(err instanceof Error ? err.message : 'LAN discovery failed.');
     } finally {
       setDiscovering(false);
     }
@@ -574,7 +648,7 @@ export default function App() {
       setDiscovered(res.devices || []);
       if (res.devices.length === 0) {
         setDiscoveryMessage(
-          `Scanned ${res.subnet}.1–.254 on port 8060 with no Roku replies. Verify the subnet prefix and Roku "Control by mobile apps" setting.`
+          `Scanned ${res.subnet}.1–.254 on port 8060 from the server with no Roku replies. Verify the subnet prefix and Roku "Control by mobile apps" setting.`
         );
       } else {
         setDiscoveryMessage(`Found ${res.devices.length} Roku device(s) on ${res.subnet}.0/24.`);
@@ -602,12 +676,25 @@ export default function App() {
           : d
       )
     );
-    setDiscoveryMessage(`Assigned ${found.name} (${found.ip}) to Slot 0${slot}.`);
+    setDiscoveryMessage(`Assigned ${found.name} (${found.ip}) to Slot 0${slot} and synced to server.`);
   }, []);
+
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasscodeError(null);
+    setRelayPasscode(passcodeInput);
+    const ok = await hydrateFromServer();
+    if (!ok) {
+      setRelayPasscode('');
+      setPasscodeError('Incorrect relay passcode.');
+    } else {
+      setPasscodeInput('');
+    }
+  };
 
   // Desktop keyboard shortcuts when Remote view is open and focus is not inside a text field
   useEffect(() => {
-    if (!keyboardEnabled || activeView !== 'remote') return;
+    if (!keyboardEnabled || activeView !== 'remote' || passcodeLocked) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -644,7 +731,6 @@ export default function App() {
         R: { key: 'InstantReplay', label: 'Instant Replay' },
       };
 
-      // Keys 1-4 quickly switch active Roku Ultra slot
       if (['1', '2', '3', '4'].includes(e.key)) {
         const slotIndex = Number(e.key) - 1;
         if (devices[slotIndex]) {
@@ -665,12 +751,47 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [keyboardEnabled, activeView, devices, soundEnabled, handlePressKey]);
+  }, [keyboardEnabled, activeView, passcodeLocked, devices, soundEnabled, handlePressKey]);
 
   const handleOpenDiscover = () => {
     setActiveView('setup');
     handleRunSsdpDiscovery();
   };
+
+  if (passcodeLocked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0E0F12] px-4 text-[#F1F3F5]">
+        <form
+          onSubmit={handleUnlockSubmit}
+          className="w-full max-w-sm rounded-2xl border border-white/[0.09] bg-[#13151B] p-6 space-y-4"
+        >
+          <div className="flex items-center gap-2.5">
+            <Lock className="h-5 w-5 text-violet-400" />
+            <h1 className="font-display text-lg font-semibold text-white">RokuDeck Relay</h1>
+          </div>
+          <p className="text-xs leading-relaxed text-zinc-400">
+            Enter the server passcode configured in <span className="font-mono text-zinc-200">ROKUDECK_PASSCODE</span> to relay commands to your 4 Roku Ultras.
+          </p>
+          <input
+            type="password"
+            value={passcodeInput}
+            onChange={(e) => setPasscodeInput(e.target.value)}
+            placeholder="Relay passcode"
+            autoFocus
+            className="h-11 w-full rounded-xl border border-white/[0.1] bg-[#0B0D11] px-3.5 text-sm text-white placeholder:text-zinc-500"
+          />
+          {passcodeError && <p className="text-xs text-amber-400">{passcodeError}</p>}
+          <button
+            type="submit"
+            disabled={!passcodeInput.trim()}
+            className="hw-key-accent h-11 w-full rounded-xl text-sm font-semibold text-white cursor-pointer disabled:opacity-45"
+          >
+            Unlock Relay
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#0E0F12] text-[#F1F3F5] pb-20 md:pb-10">
@@ -787,6 +908,8 @@ export default function App() {
           <SetupView
             devices={devices}
             transportMode={transportMode}
+            serverHostname={serverHostname}
+            configSynced={configSynced}
             lanInterfaces={lanInterfaces}
             discovered={discovered}
             discovering={discovering}

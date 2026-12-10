@@ -1,4 +1,4 @@
-export type TransportMode = 'relay' | 'direct' | 'practice';
+export type TransportMode = 'relay' | 'practice';
 
 export type ViewTab = 'remote' | 'quad' | 'channels' | 'setup';
 

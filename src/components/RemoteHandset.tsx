@@ -80,11 +80,7 @@ export function RemoteHandset({
               {targetTitle}
             </span>
             <span className="font-mono text-[11px] tabular-nums text-zinc-400 whitespace-nowrap shrink-0">
-              {transportMode === 'relay'
-                ? 'LAN Relay'
-                : transportMode === 'direct'
-                ? 'Direct ECP'
-                : 'Practice'}
+              {transportMode === 'relay' ? 'Server Relay' : 'Practice'}
             </span>
           </div>
 
@@ -95,11 +91,11 @@ export function RemoteHandset({
           <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[11px]">
             {feedback ? (
               <>
-                <span className="truncate text-zinc-300">
+                <span className="truncate text-zinc-300 shrink-0">
                   {feedback.label}
                 </span>
                 <span
-                  className={`font-mono tabular-nums whitespace-nowrap shrink-0 ${
+                  className={`font-mono tabular-nums text-right ${
                     feedback.status === 'error'
                       ? 'text-amber-400'
                       : feedback.status === 'simulated'
@@ -112,7 +108,7 @@ export function RemoteHandset({
               </>
             ) : (
               <>
-                <span className="text-zinc-500">Ready for ECP input</span>
+                <span className="text-zinc-500">Ready via server relay</span>
                 <span className="font-mono text-zinc-500">
                   {keyboardEnabled ? 'Keys On' : 'Touch / Click'}
                 </span>
@@ -122,13 +118,17 @@ export function RemoteHandset({
 
           {feedback?.status === 'error' && transportMode !== 'practice' && (
             <div className="mt-2 flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[11px] text-zinc-400">
-              <span className="truncate">Not on your home LAN right now?</span>
+              <span className="truncate">
+                {feedback.detail.includes('403')
+                  ? 'Roku OS blocked keypress in Limited/Default mode'
+                  : 'Server could not complete command'}
+              </span>
               <button
                 type="button"
                 onClick={onSwitchToPractice}
                 className="font-medium text-violet-400 hover:text-violet-300 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Try Practice Mode
+                Practice Mode
               </button>
             </div>
           )}

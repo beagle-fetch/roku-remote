@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { RefreshCw, Search, Send } from 'lucide-react';
+import { getRelayIconUrl } from '../lib/roku';
 import type { RokuChannel, RokuDevice, TransportMode } from '../types/roku';
 
 interface ChannelsViewProps {
@@ -172,7 +173,7 @@ function ChannelCard({
       <div className="flex items-center gap-3">
         {channel.fromDevice && transportMode === 'relay' && !imgError ? (
           <img
-            src={`/api/roku/icon?ip=${encodeURIComponent(activeDevice.ip)}&appId=${encodeURIComponent(channel.id)}`}
+            src={getRelayIconUrl(activeDevice.ip, channel.id)}
             alt={channel.name}
             referrerPolicy="no-referrer"
             onError={() => setImgError(true)}
