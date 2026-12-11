@@ -1,5 +1,7 @@
 import type {
   DiscoveredRoku,
+  KeepAliveKey,
+  KeepAliveState,
   LanInterfaceInfo,
   MacroStep,
   RokuChannel,
@@ -8,6 +10,12 @@ import type {
   RokuMacro,
   TransportMode,
 } from '../types/roku';
+
+export const DEFAULT_KEEP_ALIVE: KeepAliveState = {
+  enabled: false,
+  intervalMinutes: 5,
+  key: 'Backspace',
+};
 
 export const ROKU_ECP_PORT = 8060;
 
@@ -217,8 +225,7 @@ export async function fetchServerHealth(): Promise<ServerHealthInfo> {
   }
 }
 
-export async function fetchServerConfig(): Promise<{
-  unauthorized?: boolean;
+export interface ServerConfigPayload {
   devices?: Array<{
     id: string;
     slot: 1 | 2 | 3 | 4;
@@ -226,25 +233,40 @@ export async function fetchServerConfig(): Promise<{
     room: string;
     ip: string;
     model: string;
+    softwareVersion?: string;
   }>;
+  discovered?: DiscoveredRoku[];
   macros?: RokuMacro[];
-}> {
+  activeDeviceId?: string;
+  keepAlive?: KeepAliveState;
+  updatedAt?: number;
+}
+
+export async function fetchServerConfig(): Promise<
+  ServerConfigPayload & {
+    ok: boolean;
+    unauthorized?: boolean;
+  }
+> {
   try {
     const res = await fetch('/api/config', { headers: buildAuthHeaders() });
-    if (res.status === 401) return { unauthorized: true };
-    if (!res.ok) return {};
-    return await res.json();
+    if (res.status === 401) return { ok: false, unauthorized: true };
+    if (!res.ok) return { ok: false };
+    const data = await res.json();
+    return { ok: true, ...data };
   } catch {
-    return {};
+    return { ok: false };
   }
 }
 
 export async function saveServerConfig(
   devices: RokuDevice[],
-  macros: RokuMacro[]
+  macros: RokuMacro[],
+  activeDeviceId?: string
 ): Promise<{ ok: boolean; unauthorized?: boolean }> {
   try {
     const payload = {
+      activeDeviceId,
       devices: devices.map((d) => ({
         id: d.id,
         slot: d.slot,
@@ -252,6 +274,7 @@ export async function saveServerConfig(
         room: d.room,
         ip: d.ip,
         model: d.model,
+        softwareVersion: d.softwareVersion,
       })),
       macros,
     };
@@ -269,6 +292,7 @@ export async function saveServerConfig(
 
 export async function discoverLanRokus(): Promise<{
   devices: DiscoveredRoku[];
+  savedConfig?: ServerConfigPayload;
   lanInterfaces: LanInterfaceInfo[];
 }> {
   const res = await fetch('/api/roku/discover', { headers: buildAuthHeaders() });
@@ -280,6 +304,7 @@ export async function discoverLanRokus(): Promise<{
 export async function scanLanSubnet(subnet: string): Promise<{
   subnet: string;
   devices: DiscoveredRoku[];
+  savedConfig?: ServerConfigPayload;
 }> {
   const res = await fetch('/api/roku/scan', {
     method: 'POST',
@@ -539,4 +564,71 @@ export async function runMacroCommand(
     avgMs: Date.now() - started,
     error: totalSucceeded === 0 ? 'No Roku devices responded on the server LAN' : undefined,
   };
+}
+
+export async function fetchKeepAliveState(): Promise<{
+  ok: boolean;
+  keepAlive?: KeepAliveState;
+  unauthorized?: boolean;
+}> {
+  try {
+    const res = await fetch('/api/roku/keepalive', { headers: buildAuthHeaders() });
+    if (res.status === 401) return { ok: false, unauthorized: true };
+    if (!res.ok) return { ok: false };
+    const data = await res.json();
+    return { ok: true, keepAlive: data.keepAlive };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function updateKeepAliveState(
+  patch: {
+    enabled?: boolean;
+    intervalMinutes?: 1 | 5 | 10 | 15;
+    key?: KeepAliveKey;
+    pulseNow?: boolean;
+    ips?: string[];
+  },
+  mode: TransportMode,
+  current: KeepAliveState
+): Promise<{
+  ok: boolean;
+  keepAlive: KeepAliveState;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  if (mode === 'practice') {
+    const next: KeepAliveState = {
+      ...current,
+      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled,
+      intervalMinutes: patch.intervalMinutes ?? current.intervalMinutes,
+      key: patch.key ?? current.key,
+      lastPulseAt:
+        patch.pulseNow || (!current.enabled && patch.enabled) ? Date.now() : current.lastPulseAt,
+      lastPulseSummary:
+        patch.pulseNow || (!current.enabled && patch.enabled)
+          ? '4/4 awake (simulated)'
+          : current.lastPulseSummary,
+    };
+    return { ok: true, keepAlive: next };
+  }
+
+  try {
+    const res = await fetch('/api/roku/keepalive', {
+      method: 'POST',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(patch),
+    });
+    if (res.status === 401) {
+      return { ok: false, keepAlive: current, unauthorized: true, error: 'Passcode required' };
+    }
+    const data = await res.json();
+    if (!res.ok) {
+      return { ok: false, keepAlive: current, error: data.error || 'Keep Alive update failed' };
+    }
+    return { ok: true, keepAlive: data.keepAlive };
+  } catch {
+    return { ok: false, keepAlive: current, error: 'Could not reach relay server' };
+  }
 }

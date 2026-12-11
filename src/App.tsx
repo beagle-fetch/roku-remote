@@ -10,9 +10,11 @@ import { TopBar } from './components/TopBar';
 import {
   DEFAULT_CHANNELS,
   DEFAULT_DEVICES,
+  DEFAULT_KEEP_ALIVE,
   DEFAULT_MACROS,
   discoverLanRokus,
   fetchDeviceApps,
+  fetchKeepAliveState,
   fetchServerConfig,
   fetchServerHealth,
   isPrivateLanIp,
@@ -25,10 +27,13 @@ import {
   sendLaunchCommand,
   sendTextCommand,
   setRelayPasscode,
+  updateKeepAliveState,
 } from './lib/roku';
 import type {
   CommandFeedback,
   DiscoveredRoku,
+  KeepAliveKey,
+  KeepAliveState,
   LanInterfaceInfo,
   RokuChannel,
   RokuDevice,
@@ -130,13 +135,19 @@ export default function App() {
   const [passcodeLocked, setPasscodeLocked] = useState(false);
   const [passcodeInput, setPasscodeInput] = useState('');
   const [passcodeError, setPasscodeError] = useState<string | null>(null);
+  const [keepAlive, setKeepAlive] = useState<KeepAliveState>(DEFAULT_KEEP_ALIVE);
+  const [updatingKeepAlive, setUpdatingKeepAlive] = useState(false);
 
   const keyFlashTimer = useRef<number | null>(null);
+  const userModifiedConfigRef = useRef(false);
 
   const hydrateFromServer = useCallback(async () => {
     const serverCfg = await fetchServerConfig();
     if (serverCfg.unauthorized) {
       setPasscodeLocked(true);
+      return false;
+    }
+    if (!serverCfg.ok) {
       return false;
     }
 
@@ -155,19 +166,54 @@ export default function App() {
             room: srv.room,
             ip: srv.ip,
             model: srv.model,
+            softwareVersion: srv.softwareVersion || existing.softwareVersion,
           };
         })
       );
+    } else {
+      // Server has no saved config yet — push current browser config to server immediately
+      const localDevices = loadStoredDevices();
+      const localMacros = loadStoredMacros();
+      await saveServerConfig(localDevices, localMacros, activeDeviceId);
+    }
+
+    if (serverCfg.discovered && serverCfg.discovered.length > 0) {
+      setDiscovered(serverCfg.discovered);
     }
 
     if (serverCfg.macros && serverCfg.macros.length > 0) {
       setMacros(serverCfg.macros);
     }
 
+    if (serverCfg.activeDeviceId) {
+      setActiveDeviceId(serverCfg.activeDeviceId);
+    }
+
+    if (serverCfg.keepAlive) {
+      setKeepAlive(serverCfg.keepAlive);
+    }
+
     setConfigLoadedFromServer(true);
     setConfigSynced(true);
     return true;
-  }, []);
+  }, [activeDeviceId]);
+
+  useEffect(() => {
+    if (transportMode !== 'relay' || passcodeLocked || !configLoadedFromServer || !keepAlive.enabled) {
+      return;
+    }
+    const timer = window.setInterval(async () => {
+      const res = await fetchKeepAliveState();
+      if (res.unauthorized) {
+        setPasscodeLocked(true);
+        return;
+      }
+      if (res.ok && res.keepAlive) {
+        setKeepAlive(res.keepAlive);
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [transportMode, passcodeLocked, configLoadedFromServer, keepAlive.enabled]);
 
   useEffect(() => {
     let active = true;
@@ -217,10 +263,11 @@ export default function App() {
     }
   }, [activeDeviceId, transportMode, keyboardEnabled, soundEnabled]);
 
-  // Persist device slots & macros back to the relay server so off-LAN clients share one config
+  // Persist device slots & macros back to the relay server whenever modified by the user
   const deviceConfigSignature = useMemo(
     () =>
       JSON.stringify({
+        activeDeviceId,
         devices: devices.map((d) => ({
           id: d.id,
           slot: d.slot,
@@ -228,24 +275,25 @@ export default function App() {
           room: d.room,
           ip: d.ip,
           model: d.model,
+          softwareVersion: d.softwareVersion,
         })),
         macros,
       }),
-    [devices, macros]
+    [activeDeviceId, devices, macros]
   );
 
   useEffect(() => {
-    if (!configLoadedFromServer || passcodeLocked) return;
+    if (!configLoadedFromServer || passcodeLocked || !userModifiedConfigRef.current) return;
     setConfigSynced(false);
     const timer = window.setTimeout(() => {
-      saveServerConfig(devices, macros).then((res) => {
+      saveServerConfig(devices, macros, activeDeviceId).then((res) => {
         if (res.unauthorized) {
           setPasscodeLocked(true);
           return;
         }
         setConfigSynced(res.ok);
       });
-    }, 450);
+    }, 300);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deviceConfigSignature, configLoadedFromServer, passcodeLocked]);
@@ -624,13 +672,31 @@ export default function App() {
       const res = await discoverLanRokus();
       setLanInterfaces(res.lanInterfaces || []);
       setDiscovered(res.devices || []);
+      if (res.savedConfig?.devices && res.savedConfig.devices.length === 4) {
+        setDevices((prev) =>
+          res.savedConfig!.devices!.map((srv, idx) => {
+            const existing = prev[idx] || DEFAULT_DEVICES[idx];
+            return {
+              ...existing,
+              id: srv.id,
+              slot: srv.slot,
+              name: srv.name,
+              room: srv.room,
+              ip: srv.ip,
+              model: srv.model,
+              softwareVersion: srv.softwareVersion || existing.softwareVersion,
+            };
+          })
+        );
+        setConfigSynced(true);
+      }
       if (res.devices.length === 0) {
         setDiscoveryMessage(
           'No Roku devices replied to SSDP on this server’s LAN interfaces. Try the /24 subnet scanner below using your Roku subnet (e.g. 192.168.1).'
         );
       } else {
         setDiscoveryMessage(
-          `Found ${res.devices.length} Roku device${res.devices.length === 1 ? '' : 's'} on the server LAN. Assign each one to Slots 1–4 below.`
+          `Found and saved ${res.devices.length} Roku device${res.devices.length === 1 ? '' : 's'} on the server LAN.`
         );
       }
     } catch (err) {
@@ -646,12 +712,30 @@ export default function App() {
     try {
       const res = await scanLanSubnet(subnet);
       setDiscovered(res.devices || []);
+      if (res.savedConfig?.devices && res.savedConfig.devices.length === 4) {
+        setDevices((prev) =>
+          res.savedConfig!.devices!.map((srv, idx) => {
+            const existing = prev[idx] || DEFAULT_DEVICES[idx];
+            return {
+              ...existing,
+              id: srv.id,
+              slot: srv.slot,
+              name: srv.name,
+              room: srv.room,
+              ip: srv.ip,
+              model: srv.model,
+              softwareVersion: srv.softwareVersion || existing.softwareVersion,
+            };
+          })
+        );
+        setConfigSynced(true);
+      }
       if (res.devices.length === 0) {
         setDiscoveryMessage(
           `Scanned ${res.subnet}.1–.254 on port 8060 from the server with no Roku replies. Verify the subnet prefix and Roku "Control by mobile apps" setting.`
         );
       } else {
-        setDiscoveryMessage(`Found ${res.devices.length} Roku device(s) on ${res.subnet}.0/24.`);
+        setDiscoveryMessage(`Found and saved ${res.devices.length} Roku device(s) on ${res.subnet}.0/24.`);
       }
     } catch (err) {
       setDiscoveryMessage(err instanceof Error ? err.message : 'Subnet scan failed.');
@@ -661,6 +745,7 @@ export default function App() {
   }, []);
 
   const handleAssignDiscovered = useCallback((found: DiscoveredRoku, slot: 1 | 2 | 3 | 4) => {
+    userModifiedConfigRef.current = true;
     setDevices((prev) =>
       prev.map((d) =>
         d.slot === slot
@@ -668,6 +753,7 @@ export default function App() {
               ...d,
               ip: found.ip,
               name: found.name || d.name,
+              room: (found.name || d.room).slice(0, 20),
               model: found.modelName || d.model,
               softwareVersion: found.softwareVersion || d.softwareVersion,
               reachable: true,
@@ -676,7 +762,7 @@ export default function App() {
           : d
       )
     );
-    setDiscoveryMessage(`Assigned ${found.name} (${found.ip}) to Slot 0${slot} and synced to server.`);
+    setDiscoveryMessage(`Assigned ${found.name} (${found.ip}) to Slot 0${slot} and saved to server.`);
   }, []);
 
   const handleUnlockSubmit = async (e: React.FormEvent) => {
@@ -691,6 +777,64 @@ export default function App() {
       setPasscodeInput('');
     }
   };
+
+  const handleUpdateKeepAlive = useCallback(
+    async (patch: {
+      enabled?: boolean;
+      intervalMinutes?: 1 | 5 | 10 | 15;
+      key?: KeepAliveKey;
+      pulseNow?: boolean;
+    }) => {
+      if (soundEnabled) playTactileClick(Boolean(patch.enabled || patch.pulseNow));
+      setUpdatingKeepAlive(true);
+      try {
+        const ips = devices.map((d) => d.ip).filter(isPrivateLanIp);
+        const res = await updateKeepAliveState(
+          { ...patch, ips },
+          transportMode,
+          keepAlive
+        );
+        if (res.unauthorized) {
+          setPasscodeLocked(true);
+          return;
+        }
+        setKeepAlive(res.keepAlive);
+        if (!res.ok) {
+          setFeedback({
+            id: Date.now(),
+            label: 'Keep Alive',
+            targets: devices.map((d) => d.room),
+            status: 'error',
+            detail: res.error || 'Keep Alive update failed',
+            timestamp: Date.now(),
+          });
+          return;
+        }
+        if (patch.pulseNow || typeof patch.enabled === 'boolean') {
+          const isPulse = Boolean(patch.pulseNow);
+          setFeedback({
+            id: Date.now(),
+            label: isPulse
+              ? 'Keep Alive Pulse'
+              : res.keepAlive.enabled
+              ? 'Keep Alive On'
+              : 'Keep Alive Off',
+            targets: devices.map((d) => d.room),
+            status: transportMode === 'practice' ? 'simulated' : 'ok',
+            detail:
+              res.keepAlive.lastPulseSummary ||
+              (res.keepAlive.enabled
+                ? `Every ${res.keepAlive.intervalMinutes}m (${res.keepAlive.key})`
+                : 'Disabled'),
+            timestamp: Date.now(),
+          });
+        }
+      } finally {
+        setUpdatingKeepAlive(false);
+      }
+    },
+    [soundEnabled, devices, transportMode, keepAlive]
+  );
 
   // Desktop keyboard shortcuts when Remote view is open and focus is not inside a text field
   useEffect(() => {
@@ -735,6 +879,7 @@ export default function App() {
         const slotIndex = Number(e.key) - 1;
         if (devices[slotIndex]) {
           e.preventDefault();
+          userModifiedConfigRef.current = true;
           setTargetScope('single');
           setActiveDeviceId(devices[slotIndex].id);
           if (soundEnabled) playTactileClick(false);
@@ -812,7 +957,10 @@ export default function App() {
               groupIds={groupIds}
               transportMode={transportMode}
               probingId={probingId}
+              keepAlive={keepAlive}
+              updatingKeepAlive={updatingKeepAlive}
               onSelectDevice={(id) => {
+                userModifiedConfigRef.current = true;
                 setActiveDeviceId(id);
                 if (targetScope === 'all') setTargetScope('single');
               }}
@@ -828,6 +976,8 @@ export default function App() {
               }}
               onProbeDevice={handleProbeDevice}
               onQuickBroadcastAll={(key, label) => executeKeyOnDevices(devices, key, label)}
+              onToggleKeepAlive={() => handleUpdateKeepAlive({ enabled: !keepAlive.enabled })}
+              onPulseKeepAliveNow={() => handleUpdateKeepAlive({ pulseNow: true })}
             />
 
             <RemoteHandset
@@ -866,8 +1016,14 @@ export default function App() {
               onPressKey={handlePressKey}
               onLaunchChannel={(channel) => handleLaunchChannelOnDevices(targetDevices, channel)}
               onRunMacro={handleRunMacro}
-              onAddMacro={(macro) => setMacros((prev) => [...prev, macro])}
-              onDeleteMacro={(id) => setMacros((prev) => prev.filter((m) => m.id !== id))}
+              onAddMacro={(macro) => {
+                userModifiedConfigRef.current = true;
+                setMacros((prev) => [...prev, macro]);
+              }}
+              onDeleteMacro={(id) => {
+                userModifiedConfigRef.current = true;
+                setMacros((prev) => prev.filter((m) => m.id !== id));
+              }}
               onOpenAllChannels={() => setActiveView('channels')}
             />
           </div>
@@ -878,11 +1034,15 @@ export default function App() {
             devices={devices}
             channels={DEFAULT_CHANNELS}
             transportMode={transportMode}
+            keepAlive={keepAlive}
+            updatingKeepAlive={updatingKeepAlive}
+            onToggleKeepAlive={() => handleUpdateKeepAlive({ enabled: !keepAlive.enabled })}
             onPressDeviceKey={(device, key, label) => executeKeyOnDevices([device], key, label)}
             onLaunchDeviceChannel={(device, channel) =>
               handleLaunchChannelOnDevices([device], channel)
             }
             onFocusInRemote={(deviceId) => {
+              userModifiedConfigRef.current = true;
               setActiveDeviceId(deviceId);
               setTargetScope('single');
               setActiveView('remote');
@@ -916,16 +1076,21 @@ export default function App() {
             scanningSubnet={scanningSubnet}
             probingId={probingId}
             discoveryMessage={discoveryMessage}
+            keepAlive={keepAlive}
+            updatingKeepAlive={updatingKeepAlive}
             onChangeTransport={setTransportMode}
-            onUpdateDevice={(id, patch) =>
-              setDevices((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)))
-            }
+            onUpdateDevice={(id, patch) => {
+              userModifiedConfigRef.current = true;
+              setDevices((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)));
+            }}
             onProbeDevice={handleProbeDevice}
             onProbeAll={handleProbeAll}
             onRunSsdpDiscovery={handleRunSsdpDiscovery}
             onRunSubnetScan={handleRunSubnetScan}
             onAssignDiscovered={handleAssignDiscovered}
+            onUpdateKeepAlive={handleUpdateKeepAlive}
             onResetDefaults={() => {
+              userModifiedConfigRef.current = true;
               setDevices(DEFAULT_DEVICES);
               setMacros(DEFAULT_MACROS);
               setDiscoveryMessage('Restored default 4 Roku Ultra slots and macros.');

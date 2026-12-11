@@ -1,4 +1,5 @@
 import {
+  Activity,
   ArrowLeft,
   BellRing,
   ChevronDown,
@@ -12,12 +13,15 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { RokuChannel, RokuDevice, RokuKey, TransportMode } from '../types/roku';
+import type { KeepAliveState, RokuChannel, RokuDevice, RokuKey, TransportMode } from '../types/roku';
 
 interface QuadDeckViewProps {
   devices: RokuDevice[];
   channels: RokuChannel[];
   transportMode: TransportMode;
+  keepAlive: KeepAliveState;
+  updatingKeepAlive: boolean;
+  onToggleKeepAlive: () => void;
   onPressDeviceKey: (device: RokuDevice, key: RokuKey, label: string) => void;
   onLaunchDeviceChannel: (device: RokuDevice, channel: RokuChannel) => void;
   onFocusInRemote: (deviceId: string) => void;
@@ -28,6 +32,9 @@ export function QuadDeckView({
   devices,
   channels,
   transportMode,
+  keepAlive,
+  updatingKeepAlive,
+  onToggleKeepAlive,
   onPressDeviceKey,
   onLaunchDeviceChannel,
   onFocusInRemote,
@@ -46,6 +53,24 @@ export function QuadDeckView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleKeepAlive}
+            disabled={updatingKeepAlive}
+            aria-pressed={keepAlive.enabled}
+            className={`inline-flex h-10 items-center gap-2 rounded-lg border px-3.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-55 ${
+              keepAlive.enabled
+                ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                : 'hw-key border-white/[0.08] text-zinc-100'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span>
+              {keepAlive.enabled
+                ? `Keep Alive: On (${keepAlive.intervalMinutes}m)`
+                : 'Keep Alive: Off'}
+            </span>
+          </button>
           <button
             type="button"
             onClick={() => onBroadcastAll('Play', 'Play / Pause All 4')}

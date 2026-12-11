@@ -1,5 +1,5 @@
-import { Check, Home, Pause, Power, RefreshCw, VolumeX } from 'lucide-react';
-import type { RokuDevice, RokuKey, TransportMode } from '../types/roku';
+import { Activity, Check, Home, Pause, Power, RefreshCw, VolumeX } from 'lucide-react';
+import type { KeepAliveState, RokuDevice, RokuKey, TransportMode } from '../types/roku';
 
 export type TargetScope = 'single' | 'group' | 'all';
 
@@ -10,11 +10,15 @@ interface DeviceSidebarProps {
   groupIds: string[];
   transportMode: TransportMode;
   probingId: string | null;
+  keepAlive: KeepAliveState;
+  updatingKeepAlive: boolean;
   onSelectDevice: (id: string) => void;
   onSetScope: (scope: TargetScope) => void;
   onToggleGroupMember: (id: string) => void;
   onProbeDevice: (device: RokuDevice) => void;
   onQuickBroadcastAll: (key: RokuKey, label: string) => void;
+  onToggleKeepAlive: () => void;
+  onPulseKeepAliveNow: () => void;
 }
 
 export function DeviceSidebar({
@@ -24,11 +28,15 @@ export function DeviceSidebar({
   groupIds,
   transportMode,
   probingId,
+  keepAlive,
+  updatingKeepAlive,
   onSelectDevice,
   onSetScope,
   onToggleGroupMember,
   onProbeDevice,
   onQuickBroadcastAll,
+  onToggleKeepAlive,
+  onPulseKeepAliveNow,
 }: DeviceSidebarProps) {
   return (
     <aside className="flex flex-col gap-6">
@@ -231,6 +239,49 @@ export function DeviceSidebar({
             <Power className="h-3.5 w-3.5 text-rose-400" />
             <span>All Off</span>
           </button>
+        </div>
+
+        {/* Multiviewer Keep Alive */}
+        <div className="mt-3 rounded-xl border border-white/[0.07] bg-[#13151B] p-3">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={onToggleKeepAlive}
+              disabled={updatingKeepAlive}
+              aria-pressed={keepAlive.enabled}
+              className={`flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-55 ${
+                keepAlive.enabled
+                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                  : 'hw-key border-white/[0.08] text-zinc-200'
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5 shrink-0" />
+              <span>{keepAlive.enabled ? 'Keep Alive: On' : 'Keep Alive: Off'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onPulseKeepAliveNow}
+              disabled={updatingKeepAlive}
+              title="Send keep-alive wake pulse to all 4 Rokus right now"
+              className="hw-key min-h-[42px] rounded-lg border border-white/[0.08] px-3 text-xs font-medium text-zinc-300 hover:text-white whitespace-nowrap cursor-pointer disabled:opacity-55"
+            >
+              Pulse
+            </button>
+          </div>
+
+          <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+            <span>
+              {keepAlive.enabled
+                ? `Multiviewer awake · Every ${keepAlive.intervalMinutes}m`
+                : 'Prevent sleep across all 4 Rokus'}
+            </span>
+            {keepAlive.lastPulseSummary && (
+              <span className="truncate font-mono text-zinc-300">
+                {keepAlive.lastPulseSummary}
+              </span>
+            )}
+          </div>
         </div>
       </div>
     </aside>

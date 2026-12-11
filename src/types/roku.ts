@@ -106,3 +106,13 @@ export interface LanInterfaceInfo {
   address: string;
   subnetPrefix: string;
 }
+
+export type KeepAliveKey = 'Backspace' | 'PowerOn' | 'InstantReplay' | 'Info';
+
+export interface KeepAliveState {
+  enabled: boolean;
+  intervalMinutes: 1 | 5 | 10 | 15;
+  key: KeepAliveKey;
+  lastPulseAt?: number;
+  lastPulseSummary?: string;
+}

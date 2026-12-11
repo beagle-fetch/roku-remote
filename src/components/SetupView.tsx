@@ -1,8 +1,10 @@
 import { useState } from 'react';
-import { Check, Radio, RefreshCw, Search, Wifi } from 'lucide-react';
+import { Activity, Check, Radio, RefreshCw, Search, Wifi } from 'lucide-react';
 import { isPrivateLanIp } from '../lib/roku';
 import type {
   DiscoveredRoku,
+  KeepAliveKey,
+  KeepAliveState,
   LanInterfaceInfo,
   RokuDevice,
   TransportMode,
@@ -19,6 +21,8 @@ interface SetupViewProps {
   scanningSubnet: boolean;
   probingId: string | null;
   discoveryMessage: string | null;
+  keepAlive: KeepAliveState;
+  updatingKeepAlive: boolean;
   onChangeTransport: (mode: TransportMode) => void;
   onUpdateDevice: (id: string, patch: Partial<RokuDevice>) => void;
   onProbeDevice: (device: RokuDevice) => void;
@@ -26,6 +30,12 @@ interface SetupViewProps {
   onRunSsdpDiscovery: () => void;
   onRunSubnetScan: (subnet: string) => void;
   onAssignDiscovered: (discovered: DiscoveredRoku, slot: 1 | 2 | 3 | 4) => void;
+  onUpdateKeepAlive: (patch: {
+    enabled?: boolean;
+    intervalMinutes?: 1 | 5 | 10 | 15;
+    key?: KeepAliveKey;
+    pulseNow?: boolean;
+  }) => void;
   onResetDefaults: () => void;
 }
 
@@ -40,6 +50,8 @@ export function SetupView({
   scanningSubnet,
   probingId,
   discoveryMessage,
+  keepAlive,
+  updatingKeepAlive,
   onChangeTransport,
   onUpdateDevice,
   onProbeDevice,
@@ -47,6 +59,7 @@ export function SetupView({
   onRunSsdpDiscovery,
   onRunSubnetScan,
   onAssignDiscovered,
+  onUpdateKeepAlive,
   onResetDefaults,
 }: SetupViewProps) {
   const defaultSubnet = lanInterfaces[0]?.subnetPrefix || '192.168.1';
@@ -340,6 +353,92 @@ export function SetupView({
               </div>
             ))}
           </div>
+        )}
+      </section>
+
+      {/* Multiviewer Keep Alive Configuration */}
+      <section className="rounded-2xl border border-white/[0.08] bg-[#13151B] p-5 sm:p-6 space-y-4">
+        <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+          <div>
+            <h2 className="font-display text-base font-semibold text-white">
+              Multiviewer Keep Alive
+            </h2>
+            <p className="mt-1 text-xs text-zinc-400">
+              Runs automatically on the server in the background—even when your browser is closed—so all 4 Roku Ultras stay awake in your multiviewer.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onUpdateKeepAlive({ enabled: !keepAlive.enabled })}
+              disabled={updatingKeepAlive}
+              aria-pressed={keepAlive.enabled}
+              className={`inline-flex h-10 items-center gap-2 rounded-lg border px-4 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-55 ${
+                keepAlive.enabled
+                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                  : 'hw-key border-white/[0.08] text-zinc-100'
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              <span>{keepAlive.enabled ? 'Keep Alive: Enabled' : 'Enable Keep Alive'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateKeepAlive({ pulseNow: true })}
+              disabled={updatingKeepAlive}
+              className="hw-key h-10 rounded-lg border border-white/[0.08] px-4 text-xs font-medium text-zinc-200 whitespace-nowrap cursor-pointer disabled:opacity-55"
+            >
+              Pulse Now
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 border-t border-white/[0.06] pt-4 sm:grid-cols-2">
+          <label className="block">
+            <span className="mb-1.5 block text-xs font-medium text-zinc-400">
+              Wake Pulse Interval
+            </span>
+            <select
+              value={keepAlive.intervalMinutes}
+              onChange={(e) =>
+                onUpdateKeepAlive({
+                  intervalMinutes: Number(e.target.value) as 1 | 5 | 10 | 15,
+                })
+              }
+              className="h-10 w-full rounded-xl border border-white/[0.09] bg-[#0B0D11] px-3 text-sm text-white"
+            >
+              <option value={1}>Every 1 minute</option>
+              <option value={5}>Every 5 minutes (Recommended)</option>
+              <option value={10}>Every 10 minutes</option>
+              <option value={15}>Every 15 minutes</option>
+            </select>
+          </label>
+
+          <label className="block">
+            <span className="mb-1.5 block text-xs font-medium text-zinc-400">
+              ECP Keep-Alive Signal
+            </span>
+            <select
+              value={keepAlive.key}
+              onChange={(e) =>
+                onUpdateKeepAlive({ key: e.target.value as KeepAliveKey })
+              }
+              className="h-10 w-full rounded-xl border border-white/[0.09] bg-[#0B0D11] px-3 text-sm text-white"
+            >
+              <option value="Backspace">PowerOn + Backspace (Silent timer reset)</option>
+              <option value="PowerOn">PowerOn only (Wake display)</option>
+              <option value="InstantReplay">PowerOn + InstantReplay</option>
+              <option value="Info">PowerOn + Info (*)</option>
+            </select>
+          </label>
+        </div>
+
+        {keepAlive.lastPulseAt && (
+          <p className="font-mono text-xs text-zinc-400">
+            Last pulse at {new Date(keepAlive.lastPulseAt).toLocaleTimeString()} ·{' '}
+            <span className="text-zinc-200">{keepAlive.lastPulseSummary || 'Completed'}</span>
+          </p>
         )}
       </section>
 

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
@@ -16,7 +17,18 @@ const STATUS_TIMEOUT_MS = 2200;
 const SCAN_TIMEOUT_MS = 450;
 
 const DATA_DIR = path.resolve(__dirname, 'data');
-const CONFIG_FILE = path.resolve(DATA_DIR, 'config.json');
+const LOCAL_CONFIG_FILE = path.resolve(DATA_DIR, 'config.json');
+const HOME_CONFIG_DIR = path.resolve(os.homedir(), '.config', 'rokudeck');
+const HOME_CONFIG_FILE = path.resolve(HOME_CONFIG_DIR, 'config.json');
+const PID_FILE = path.resolve(HOME_CONFIG_DIR, 'rokudeck.pid');
+const LOG_FILE = path.resolve(DATA_DIR, 'rokudeck.log');
+
+const DEFAULT_PLACEHOLDER_IPS = new Set([
+  '192.168.1.101',
+  '192.168.1.102',
+  '192.168.1.103',
+  '192.168.1.104',
+]);
 
 const ALLOWED_ECP_KEYS = new Set([
   'Home',
@@ -86,6 +98,18 @@ interface StoredDeviceSlot {
   room: string;
   ip: string;
   model: string;
+  softwareVersion?: string;
+}
+
+interface StoredDiscoveredDevice {
+  ip: string;
+  name: string;
+  modelName: string;
+  modelNumber: string;
+  serialNumber: string;
+  powerMode: string;
+  softwareVersion: string;
+  supportsFindRemote: boolean;
 }
 
 interface StoredMacroStep {
@@ -103,11 +127,78 @@ interface StoredMacro {
   steps: StoredMacroStep[];
 }
 
+type KeepAliveKey = 'Backspace' | 'PowerOn' | 'InstantReplay' | 'Info';
+
+interface KeepAliveConfig {
+  enabled: boolean;
+  intervalMinutes: 1 | 5 | 10 | 15;
+  key: KeepAliveKey;
+  lastPulseAt?: number;
+  lastPulseSummary?: string;
+}
+
 interface ServerPersistedConfig {
   devices?: StoredDeviceSlot[];
+  discovered?: StoredDiscoveredDevice[];
   macros?: StoredMacro[];
+  activeDeviceId?: string;
+  keepAlive?: KeepAliveConfig;
   updatedAt?: number;
 }
+
+const DEFAULT_KEEP_ALIVE: KeepAliveConfig = {
+  enabled: false,
+  intervalMinutes: 5,
+  key: 'Backspace',
+};
+
+const ALLOWED_KEEP_ALIVE_KEYS = new Set<KeepAliveKey>([
+  'Backspace',
+  'PowerOn',
+  'InstantReplay',
+  'Info',
+]);
+
+const ALLOWED_KEEP_ALIVE_INTERVALS = new Set<1 | 5 | 10 | 15>([1, 5, 10, 15]);
+
+const INITIAL_SERVER_DEVICES: StoredDeviceSlot[] = [
+  {
+    id: 'roku-1',
+    slot: 1,
+    name: 'Living Room Ultra',
+    room: 'Living Room',
+    ip: '192.168.1.101',
+    model: 'Roku Ultra 4802X',
+    softwareVersion: '14.0',
+  },
+  {
+    id: 'roku-2',
+    slot: 2,
+    name: 'Theater Ultra',
+    room: 'Home Theater',
+    ip: '192.168.1.102',
+    model: 'Roku Ultra 4802X',
+    softwareVersion: '14.0',
+  },
+  {
+    id: 'roku-3',
+    slot: 3,
+    name: 'Primary Bedroom',
+    room: 'Bedroom',
+    ip: '192.168.1.103',
+    model: 'Roku Ultra 4800X',
+    softwareVersion: '14.0',
+  },
+  {
+    id: 'roku-4',
+    slot: 4,
+    name: 'Office Monitor',
+    room: 'Office',
+    ip: '192.168.1.104',
+    model: 'Roku Ultra 4802X',
+    softwareVersion: '14.0',
+  },
+];
 
 function decodeXmlEntities(input: string): string {
   return input
@@ -142,11 +233,8 @@ function validatePrivateLanIp(rawHost: unknown): string | null {
 
   const [a, b, c, d] = octets;
 
-  // Reject network (.0) and broadcast (.255) host addresses
   if (d === 0 || d === 255) return null;
 
-  // Allow strictly RFC1918 private ranges:
-  // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
   const is10 = a === 10;
   const is172 = a === 172 && b >= 16 && b <= 31;
   const is192 = a === 192 && b === 168;
@@ -225,26 +313,101 @@ function requirePasscodeIfConfigured(req: Request, res: Response, next: NextFunc
   next();
 }
 
+/**
+ * Reads persistent config from ~/.config/rokudeck/config.json first (survives git clean/re-clone)
+ * and falls back to ./data/config.json.
+ */
 function readServerConfig(): ServerPersistedConfig {
-  try {
-    if (!fs.existsSync(CONFIG_FILE)) return {};
-    const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (typeof parsed === 'object' && parsed !== null) {
-      return parsed as ServerPersistedConfig;
+  const candidates = [HOME_CONFIG_FILE, LOCAL_CONFIG_FILE];
+  for (const file of candidates) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const raw = fs.readFileSync(file, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === 'object' && parsed !== null) {
+        return parsed as ServerPersistedConfig;
+      }
+    } catch {
+      // Try next candidate
     }
-  } catch {
-    // Ignore malformed config file
   }
   return {};
 }
 
+/**
+ * Writes persistent config to both ~/.config/rokudeck/config.json and ./data/config.json.
+ */
 function writeServerConfig(config: ServerPersistedConfig): void {
-  if (!CONFIG_FILE.startsWith(DATA_DIR + path.sep)) {
-    throw new Error('Invalid config path');
+  const payload = JSON.stringify(config, null, 2);
+
+  try {
+    if (HOME_CONFIG_FILE.startsWith(HOME_CONFIG_DIR + path.sep)) {
+      fs.mkdirSync(HOME_CONFIG_DIR, { recursive: true });
+      fs.writeFileSync(HOME_CONFIG_FILE, payload, 'utf8');
+    }
+  } catch {
+    // Ignore if home dir is read-only
   }
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
+
+  if (LOCAL_CONFIG_FILE.startsWith(DATA_DIR + path.sep)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(LOCAL_CONFIG_FILE, payload, 'utf8');
+  }
+}
+
+/**
+ * Automatically populates any unconfigured default slots (192.168.1.101-104) with newly discovered
+ * Roku Ultras and saves the discovered list + slots to disk immediately.
+ */
+function mergeDiscoveredIntoServerConfig(foundDevices: StoredDiscoveredDevice[]): ServerPersistedConfig {
+  const current = readServerConfig();
+  const slots: StoredDeviceSlot[] =
+    Array.isArray(current.devices) && current.devices.length === 4
+      ? current.devices.map((d) => ({ ...d }))
+      : INITIAL_SERVER_DEVICES.map((d) => ({ ...d }));
+
+  if (foundDevices.length > 0) {
+    const assignedIps = new Set(slots.map((s) => s.ip));
+
+    for (const found of foundDevices) {
+      // If this IP is already assigned to a slot, refresh its name/model/OS version
+      const existingSlot = slots.find((s) => s.ip === found.ip);
+      if (existingSlot) {
+        if (found.name) existingSlot.name = found.name;
+        if (found.modelName) existingSlot.model = found.modelName;
+        if (found.softwareVersion) existingSlot.softwareVersion = found.softwareVersion;
+        continue;
+      }
+
+      // Otherwise assign it to the first slot that still has an unconfigured placeholder IP
+      const availablePlaceholder = slots.find(
+        (s) => DEFAULT_PLACEHOLDER_IPS.has(s.ip) && !foundDevices.some((f) => f.ip === s.ip)
+      );
+      if (availablePlaceholder && !assignedIps.has(found.ip)) {
+        availablePlaceholder.ip = found.ip;
+        availablePlaceholder.name = found.name || availablePlaceholder.name;
+        availablePlaceholder.room = (found.name || availablePlaceholder.room).slice(0, 20);
+        availablePlaceholder.model = found.modelName || availablePlaceholder.model;
+        availablePlaceholder.softwareVersion = found.softwareVersion || availablePlaceholder.softwareVersion;
+        assignedIps.add(found.ip);
+      }
+    }
+  }
+
+  const nextConfig: ServerPersistedConfig = {
+    ...current,
+    devices: slots,
+    discovered: foundDevices.length > 0 ? foundDevices : current.discovered || [],
+    updatedAt: Date.now(),
+  };
+
+  try {
+    writeServerConfig(nextConfig);
+  } catch {
+    // Ignore write failure
+  }
+
+  return nextConfig;
 }
 
 function buildRokuUrl(ip: string, endpointPath: string): string {
@@ -494,7 +657,194 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function stopExistingBackgroundProcess(): boolean {
+  try {
+    if (!fs.existsSync(PID_FILE)) return false;
+    const pid = parseInt(fs.readFileSync(PID_FILE, 'utf8').trim(), 10);
+    if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+      process.kill(pid, 'SIGTERM');
+      fs.unlinkSync(PID_FILE);
+      return true;
+    }
+  } catch {
+    try {
+      if (fs.existsSync(PID_FILE)) fs.unlinkSync(PID_FILE);
+    } catch {
+      // Ignore cleanup error
+    }
+  }
+  return false;
+}
+
+/**
+ * When running in production on a standalone Linux/macOS host (not inside AI Studio or Cloud Run),
+ * automatically detach into the background so `NODE_ENV=production PORT=2000 npm start`
+ * returns the shell prompt immediately.
+ */
+function maybeDaemonize(): boolean {
+  if (process.argv.includes('--stop')) {
+    const stopped = stopExistingBackgroundProcess();
+    console.log(stopped ? 'Stopped running RokuDeck background server.' : 'No running RokuDeck PID found.');
+    return true;
+  }
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const isCloudOrPreview = Boolean(process.env.APP_URL || process.env.K_SERVICE);
+  const isForegroundForced =
+    process.env.FOREGROUND === '1' ||
+    process.env.FOREGROUND === 'true' ||
+    process.argv.includes('--foreground');
+  const isAlreadyDaemonChild = process.env.ROKUDECK_DAEMON_CHILD === '1';
+
+  if (!isProd || isCloudOrPreview || isForegroundForced || isAlreadyDaemonChild) {
+    return false;
+  }
+
+  stopExistingBackgroundProcess();
+
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(HOME_CONFIG_DIR, { recursive: true });
+  const logFd = fs.openSync(LOG_FILE, 'a');
+
+  const child = spawn(process.execPath, [__filename], {
+    detached: true,
+    cwd: __dirname,
+    stdio: ['ignore', logFd, logFd],
+    env: {
+      ...process.env,
+      ROKUDECK_DAEMON_CHILD: '1',
+    },
+  });
+
+  if (child.pid) {
+    fs.writeFileSync(PID_FILE, String(child.pid), 'utf8');
+  }
+
+  child.unref();
+  const port = Number(process.env.PORT) || 2000;
+  console.log(`RokuDeck started in the background (PID ${child.pid}) on http://0.0.0.0:${port}`);
+  console.log(`Saved config: ${HOME_CONFIG_FILE}`);
+  console.log(`Server logs:  ${LOG_FILE}`);
+  console.log(`To stop:      npm stop`);
+  return true;
+}
+
+let keepAliveTimer: NodeJS.Timeout | null = null;
+
+function normalizeKeepAlive(raw?: Partial<KeepAliveConfig>): KeepAliveConfig {
+  const intervalCandidate = Number(raw?.intervalMinutes);
+  const intervalMinutes: 1 | 5 | 10 | 15 = ALLOWED_KEEP_ALIVE_INTERVALS.has(
+    intervalCandidate as 1 | 5 | 10 | 15
+  )
+    ? (intervalCandidate as 1 | 5 | 10 | 15)
+    : DEFAULT_KEEP_ALIVE.intervalMinutes;
+
+  const key: KeepAliveKey = ALLOWED_KEEP_ALIVE_KEYS.has(raw?.key as KeepAliveKey)
+    ? (raw?.key as KeepAliveKey)
+    : DEFAULT_KEEP_ALIVE.key;
+
+  return {
+    enabled: Boolean(raw?.enabled),
+    intervalMinutes,
+    key,
+    lastPulseAt: typeof raw?.lastPulseAt === 'number' ? raw.lastPulseAt : undefined,
+    lastPulseSummary:
+      typeof raw?.lastPulseSummary === 'string'
+        ? safeShortString(raw.lastPulseSummary, 100, '')
+        : undefined,
+  };
+}
+
+async function runKeepAlivePulse(ipsOverride?: string[]): Promise<{
+  keepAlive: KeepAliveConfig;
+  results: Array<{ ip: string; ok: boolean; status: number; elapsedMs: number; error?: string }>;
+}> {
+  const cfg = readServerConfig();
+  const keepAlive = normalizeKeepAlive(cfg.keepAlive);
+  const slotIps = (
+    Array.isArray(cfg.devices) && cfg.devices.length > 0 ? cfg.devices : INITIAL_SERVER_DEVICES
+  )
+    .map((d) => validatePrivateLanIp(d.ip))
+    .filter((ip): ip is string => Boolean(ip));
+
+  const targetIps =
+    Array.isArray(ipsOverride) && ipsOverride.length > 0 ? ipsOverride : slotIps;
+
+  const results = await Promise.all(
+    targetIps.map(async (ip) => {
+      const wakeRes = await fetchRoku(ip, '/keypress/PowerOn', 'POST', COMMAND_TIMEOUT_MS);
+      if (keepAlive.key === 'PowerOn' || !wakeRes.ok) {
+        return {
+          ip,
+          ok: wakeRes.ok,
+          status: wakeRes.status,
+          elapsedMs: wakeRes.elapsedMs,
+          error: wakeRes.error,
+        };
+      }
+      await sleep(120);
+      const keyRes = await fetchRoku(
+        ip,
+        `/keypress/${encodeURIComponent(keepAlive.key)}`,
+        'POST',
+        COMMAND_TIMEOUT_MS
+      );
+      return {
+        ip,
+        ok: keyRes.ok,
+        status: keyRes.status,
+        elapsedMs: wakeRes.elapsedMs + keyRes.elapsedMs,
+        error: keyRes.error,
+      };
+    })
+  );
+
+  const succeeded = results.filter((r) => r.ok).length;
+  const failed = results.filter((r) => !r.ok);
+  const summary =
+    targetIps.length === 0
+      ? 'No target IPs'
+      : failed.length === 0
+      ? `${succeeded}/${targetIps.length} awake`
+      : `${succeeded}/${targetIps.length} awake (${failed[0]?.error || 'unreachable'})`;
+
+  const updatedKeepAlive: KeepAliveConfig = {
+    ...keepAlive,
+    lastPulseAt: Date.now(),
+    lastPulseSummary: summary.slice(0, 100),
+  };
+
+  try {
+    writeServerConfig({
+      ...readServerConfig(),
+      keepAlive: updatedKeepAlive,
+      updatedAt: Date.now(),
+    });
+  } catch {
+    // Ignore disk write failure
+  }
+
+  return { keepAlive: updatedKeepAlive, results };
+}
+
+function syncKeepAliveScheduler(): void {
+  if (keepAliveTimer) {
+    clearInterval(keepAliveTimer);
+    keepAliveTimer = null;
+  }
+  const keepAlive = normalizeKeepAlive(readServerConfig().keepAlive);
+  if (!keepAlive.enabled) return;
+
+  keepAliveTimer = setInterval(() => {
+    runKeepAlivePulse().catch(() => {});
+  }, keepAlive.intervalMinutes * 60_000);
+}
+
 async function createServer() {
+  if (maybeDaemonize()) {
+    return;
+  }
+
   const app = express();
   app.use(express.json({ limit: '64kb' }));
 
@@ -504,6 +854,7 @@ async function createServer() {
       ok: true,
       hostname: os.hostname(),
       ecpPort: ROKU_ECP_PORT,
+      configPath: HOME_CONFIG_FILE,
       passcodeRequired: Boolean(getConfiguredPasscode()),
       lanInterfaces,
       likelyHomeLan: lanInterfaces.some(
@@ -518,17 +869,23 @@ async function createServer() {
 
   app.put('/api/config', requirePasscodeIfConfigured, (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown>;
+    const existing = readServerConfig();
     const nextConfig: ServerPersistedConfig = {
-      ...readServerConfig(),
+      ...existing,
       updatedAt: Date.now(),
     };
+
+    if (typeof body?.activeDeviceId === 'string') {
+      nextConfig.activeDeviceId = safeShortString(body.activeDeviceId, 24, 'roku-1');
+    }
 
     if (Array.isArray(body?.devices) && body.devices.length === 4) {
       const sanitizedDevices: StoredDeviceSlot[] = [];
       for (let idx = 0; idx < 4; idx++) {
         const raw = body.devices[idx] as Record<string, unknown> | undefined;
         const slot = (idx + 1) as 1 | 2 | 3 | 4;
-        const ip = validatePrivateLanIp(raw?.ip) || `192.168.1.${101 + idx}`;
+        const fallbackIp = existing.devices?.[idx]?.ip || `192.168.1.${101 + idx}`;
+        const ip = validatePrivateLanIp(raw?.ip) || fallbackIp;
         sanitizedDevices.push({
           id: safeShortString(raw?.id, 24, `roku-${slot}`),
           slot,
@@ -536,6 +893,7 @@ async function createServer() {
           room: safeShortString(raw?.room, 24, `Room ${slot}`),
           ip,
           model: safeShortString(raw?.model, 48, 'Roku Ultra'),
+          softwareVersion: safeShortString(raw?.softwareVersion, 24, '14.0'),
         });
       }
       nextConfig.devices = sanitizedDevices;
@@ -597,7 +955,7 @@ async function createServer() {
 
   app.get('/api/roku/discover', requirePasscodeIfConfigured, async (_req: Request, res: Response) => {
     const ips = await discoverRokusViaSsdp(2200);
-    const devices = await Promise.all(
+    const devices: StoredDiscoveredDevice[] = await Promise.all(
       ips.map(async (ip) => {
         const infoRes = await fetchRoku(ip, '/query/device-info', 'GET', STATUS_TIMEOUT_MS);
         const info = infoRes.ok ? parseDeviceInfoXml(infoRes.text) : {};
@@ -614,8 +972,11 @@ async function createServer() {
       })
     );
 
+    const savedConfig = mergeDiscoveredIntoServerConfig(devices);
+
     res.json({
       devices,
+      savedConfig,
       lanInterfaces: getLocalLanInterfaces(),
     });
   });
@@ -627,17 +988,7 @@ async function createServer() {
       return;
     }
 
-    const found: Array<{
-      ip: string;
-      name: string;
-      modelName: string;
-      modelNumber: string;
-      serialNumber: string;
-      powerMode: string;
-      softwareVersion: string;
-      supportsFindRemote: boolean;
-    }> = [];
-
+    const found: StoredDiscoveredDevice[] = [];
     const hosts: string[] = [];
     for (let i = 1; i <= 254; i++) {
       hosts.push(`${prefix}.${i}`);
@@ -669,7 +1020,9 @@ async function createServer() {
       }
     }
 
-    res.json({ subnet: prefix, devices: found });
+    const savedConfig = mergeDiscoveredIntoServerConfig(found);
+
+    res.json({ subnet: prefix, devices: found, savedConfig });
   });
 
   app.post('/api/roku/keypress', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
@@ -932,6 +1285,61 @@ async function createServer() {
     }
   });
 
+  app.get('/api/roku/keepalive', requirePasscodeIfConfigured, (_req: Request, res: Response) => {
+    const keepAlive = normalizeKeepAlive(readServerConfig().keepAlive);
+    res.json({ keepAlive });
+  });
+
+  app.post('/api/roku/keepalive', requirePasscodeIfConfigured, async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const existingCfg = readServerConfig();
+    const prevKeepAlive = normalizeKeepAlive(existingCfg.keepAlive);
+
+    const nextEnabled =
+      typeof body.enabled === 'boolean' ? body.enabled : prevKeepAlive.enabled;
+    const nextInterval = ALLOWED_KEEP_ALIVE_INTERVALS.has(
+      Number(body.intervalMinutes) as 1 | 5 | 10 | 15
+    )
+      ? (Number(body.intervalMinutes) as 1 | 5 | 10 | 15)
+      : prevKeepAlive.intervalMinutes;
+    const nextKey = ALLOWED_KEEP_ALIVE_KEYS.has(body.key as KeepAliveKey)
+      ? (body.key as KeepAliveKey)
+      : prevKeepAlive.key;
+
+    const updatedKeepAlive: KeepAliveConfig = {
+      ...prevKeepAlive,
+      enabled: nextEnabled,
+      intervalMinutes: nextInterval,
+      key: nextKey,
+    };
+
+    try {
+      writeServerConfig({
+        ...existingCfg,
+        keepAlive: updatedKeepAlive,
+        updatedAt: Date.now(),
+      });
+    } catch {
+      res.status(500).json({ error: 'Could not persist Keep Alive settings.' });
+      return;
+    }
+
+    syncKeepAliveScheduler();
+
+    const shouldPulse = Boolean(body.pulseNow) || (!prevKeepAlive.enabled && nextEnabled);
+    if (shouldPulse) {
+      const rawIps: unknown[] = Array.isArray(body.ips) ? body.ips.slice(0, 8) : [];
+      const ipsOverride = rawIps
+        .map((item) => validatePrivateLanIp(item))
+        .filter((ip): ip is string => Boolean(ip));
+      const pulse = await runKeepAlivePulse(ipsOverride.length > 0 ? ipsOverride : undefined);
+      res.json({ keepAlive: pulse.keepAlive, results: pulse.results });
+      return;
+    }
+
+    res.json({ keepAlive: updatedKeepAlive, results: [] });
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(__dirname, 'dist');
 
@@ -952,6 +1360,16 @@ async function createServer() {
   const PORT = Number(process.env.PORT) || 2000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`RokuDeck LAN relay server listening on http://0.0.0.0:${PORT}`);
+    syncKeepAliveScheduler();
+    const initialKeepAlive = normalizeKeepAlive(readServerConfig().keepAlive);
+    if (initialKeepAlive.enabled) {
+      console.log(
+        `Keep Alive enabled (every ${initialKeepAlive.intervalMinutes}m using ${initialKeepAlive.key})`
+      );
+      setTimeout(() => {
+        runKeepAlivePulse().catch(() => {});
+      }, 3000);
+    }
   });
 
   // Keep port 3000 active for the AI Studio dev preview proxy when running in AI Studio
